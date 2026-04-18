@@ -1,0 +1,83 @@
+/* Custom styles beyond Tailwind */
+body {
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+}
+
+.status-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: inline-block;
+}
+
+.status-dot.active { background: #22c55e; }
+.status-dot.inactive { background: #6b7280; }
+.status-dot.danger { background: #ef4444; }
+
+.card {
+    background: #1e293b;
+    border-radius: 12px;
+    padding: 1.25rem;
+    border: 1px solid #334155;
+}
+
+.metric-value {
+    font-size: 1.75rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+.table-container {
+    overflow-x: auto;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+th {
+    text-align: left;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #94a3b8;
+    border-bottom: 1px solid #334155;
+}
+
+td {
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    border-bottom: 1px solid #1e293b;
+}
+
+tr:hover td {
+    background: #1e293b;
+}
+
+.pill {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    text-transform: uppercase;
+}
+
+.pill-green { background: #064e3b; color: #34d399; }
+.pill-red { background: #450a0a; color: #f87171; }
+.pill-yellow { background: #422006; color: #fbbf24; }
+.pill-blue { background: #172554; color: #60a5fa; }
+.pill-gray { background: #1f2937; color: #9ca3af; }
+
+.kill-btn {
+    transition: all 0.2s;
+}
+.kill-btn:hover {
+    transform: scale(1.02);
+}
+
+#equity-chart {
+    max-height: 250px;
+}
