@@ -1,64 +1,104 @@
-# Kalshi Trading Bot
+# Kalshi Mispricings Tool
 
-An async Python bot that scans Kalshi markets, runs small trading strategies, and shows everything on a local web dashboard. It runs in **paper mode** (simulated fills, no API orders) or **live mode** (real orders on Kalshi).
+An async Python trading bot for [Kalshi](https://kalshi.com) prediction markets. It scans live markets for structural mispricings, trades them through a risk-checked order pipeline, and streams everything to a local dashboard. It runs in **paper mode** (simulated fills) or **live mode** (real orders).
 
-> Current `config.yaml` is set to `mode: live` on `production` with a $5 bankroll. Change `mode` to `paper` before experimenting.
+```
+                 ┌──────────────┐
+ Kalshi REST ──▶ │    client    │  rate-limited, cached market + orderbook reads
+                 └──────┬───────┘
+                        ▼
+                 ┌──────────────┐     ┌────────────┐
+                 │  strategies  │ ──▶ │    risk    │  position caps, exposure,
+                 └──────────────┘     └─────┬──────┘  daily loss, kill switch
+                                            ▼
+                 ┌──────────────┐     ┌────────────┐
+                 │  dashboard   │ ◀── │   orders   │  paper or live execution,
+                 │ FastAPI + SSE│     │  + SQLite  │  reconciliation, P&L
+                 └──────────────┘     └────────────┘
+```
 
-## What it does
+## Strategies
 
-| Strategy | Status | What it does |
+**Ladder arbitrage** — `bot/strategies/ladder_arb.py`
+
+Kalshi lists some events as a set of mutually exclusive brackets (for example, tomorrow's high temperature in NYC), where exactly one bracket settles at $1. The strategy reads every bracket's orderbook and looks for two conditions after taker fees:
+
+- the YES asks sum to **less than 100¢** → buy YES on every bracket and lock in the difference
+- the YES bids sum to **more than 100¢** → buy NO on every bracket
+
+When the full set does not qualify it can fall back to the top N brackets. A partial sell is still riskless; a partial buy is a directional bet and is treated as one.
+
+**Market maker** — `bot/strategies/market_maker.py`
+
+Finds markets with a wide spread that close within a few days, posts a post-only bid one cent inside the best bid, and quotes the ask once filled. Orders are cancelled on timeout, when the spread closes, or when outbid. Post-only orders pay no maker fee.
+
+**Spike fade** — `bot/strategies/spike_fade.py`
+
+Polls a watchlist and fades sharp moves over a short window. Disabled by default.
+
+## How it works
+
+| Layer | File | What it does |
 |---|---|---|
-| **Ladder arb** (`bot/strategies/ladder_arb.py`) | Built and tested. Hidden in the `run.py` menu | Looks at mutually exclusive events (for example "NYC high temp" brackets). If the sum of every bracket's YES ask is below 100¢ after taker fees, it buys every bracket. If the sum of YES bids is above 100¢, it buys NO on every bracket. If the full set doesn't qualify, it falls back to a **partial** set (the top N brackets). A partial *sell* is still riskless. A partial *buy* is **not**: you lose everything if an uncovered bracket wins. Only scans `Climate and Weather` by default. |
-| **Market maker** (`bot/strategies/market_maker.py`) | Active (the only choice in `run.py`) | Finds markets with a spread of at least 3¢ that close within 5 days. Posts a post-only bid 1¢ above the best bid. Once it fills, it posts a sell at the ask. Cancels after a 2-minute timeout, when the spread narrows, or when it's outbid. Maker fee is 0. |
-| **Spike fade** (`bot/strategies/spike_fade.py`) | Disabled | Polls 20 markets every 5 seconds and fades any move of 10¢ or more within 30 seconds. |
+| Data | `bot/client.py` | Pulls markets through the nested events endpoint (far fewer pages than listing markets), caches them for 60 seconds, and throttles reads and writes with a token bucket. |
+| Risk | `bot/risk.py` | Checks every order against per-market contract caps, total exposure, minimum balance and a daily loss limit. Breaching the loss limit trips a kill switch that persists across restarts. |
+| Execution | `bot/order_manager.py`, `bot/scheduler.py` | Each strategy runs its own loop. Arbitrage legs are grouped by event and risk-checked as a unit. A profit-taking loop exits at a target multiple or after a time limit, and a reconciliation loop syncs orders and fills with the exchange. |
+| Storage | `bot/db.py`, `migrations/` | SQLite holds orders, fills, positions, P&L snapshots, per-strategy stats and risk events. |
+| Dashboard | `dashboard/` | FastAPI app with a server-sent-events stream. Shows positions, orders, fills, P&L and risk events, with start/stop and kill-switch controls. |
 
-### Supporting pieces
+## Quick start
 
-- **Data** (`bot/client.py`): REST only. Reads markets through `GET /events?with_nested_markets=true`, which is about 50× fewer pages than `/markets`, and caches them for 60 seconds. Orderbooks come over direct HTTP because the SDK's orderbook call is broken. A token-bucket limiter keeps it at 20 reads/s and 10 writes/s.
-- **Risk** (`bot/risk.py`): checks per-ticker contract caps, total exposure, the daily loss limit (which trips a kill switch saved in SQLite), the minimum balance, and that the price is valid.
-- **Execution** (`bot/order_manager.py`, `bot/scheduler.py`): each strategy runs its own loop. Arb legs are grouped by event and checked by risk as a group before submission. The profit-taking loop exits positions at 2× the entry price or after a 1-hour TTL. Reconciliation syncs orders and fills with Kalshi, and P&L snapshots go to SQLite.
-- **Dashboard** (`dashboard/`): FastAPI with SSE on `127.0.0.1:8000`. It shows positions, orders, fills, P&L, strategy stats and risk events. It has start/stop and kill-switch controls, and you can give it manual tickers for the market maker.
-
-## Running
+Requires Python 3.10+ and a Kalshi API key (key ID plus RSA private key).
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env            # set KALSHI_API_KEY_ID
-# private key path: config.yaml → api.private_key_path
-python run.py --mode paper      # pick a strategy, then click "Start Trading" in the dashboard
+cp .env.example .env              # set KALSHI_API_KEY_ID
+```
+
+In `config.yaml`, point `api.private_key_path` at your private key file and check `mode` and `api.environment` before you run anything. **Start with `mode: paper`.**
+
+```bash
+python run.py --mode paper        # pick a strategy at the prompt
+```
+
+Then open `http://127.0.0.1:8000` and press **Start Trading**.
+
+Useful flags: `--config <path>` to use another config file, `--no-dashboard` to run headless.
+
+## Configuration
+
+Everything is in `config.yaml`:
+
+- `capital`, `risk` — bankroll, per-market caps, exposure limit, daily loss limit, profit target
+- `market_filters` — categories and the volume band to scan
+- `strategies.*` — per-strategy thresholds such as minimum edge, minimum spread, scan interval and timeouts
+
+## Tests
+
+```bash
 pytest
 ```
 
----
+48 tests cover the ladder arbitrage maths, market-maker order logic, the order manager and the risk checks.
 
-## Does this match the "mispricing arbitrage engine" design?
+## Limitations
 
-Partly. The bot has the "mutually exclusive outcome" detector and the scaffolding around it (risk, paper trading, dashboard). Most of what makes the proposed design an *engine* is missing.
+This is a working research bot, not a finished trading system. Known gaps:
 
-| Proposed component | Here? | Notes |
-|---|---|---|
-| **A. YES + NO binary arb** | ❌ Not built, and not needed | Kalshi runs a single book per market: the YES ask is defined as 100 − the best NO bid. So YES ask + NO ask on the same market is always exactly 100¢ and can't drop below $1. This opportunity doesn't exist on Kalshi. |
-| **B. Cross-market logical arb** (e.g. BTC > 110k ≤ BTC > 105k) | ❌ | Nothing builds a relationship graph or enforces monotonicity across threshold markets. This is the biggest gap and the most interesting thing to build next. |
-| **C. Mutually exclusive set arb** | ✅ (weather only) | `ladder_arb` does exactly this, including the sell side. It relies on Kalshi's `mutually_exclusive` event flag. It doesn't check that the event is also *exhaustive*, so a missing bracket breaks the guarantee. |
-| 1. Data ingestion | ⚠️ REST polling only | `websockets` is in `requirements.txt` but never used. Scans run every 10–30 seconds, so latency is high. No historical price storage. |
-| 2. Relationship engine | ❌ | The only relationship it understands is "same event + `mutually_exclusive`". No LLM or rule-based classifier, and no settlement-criteria comparison. |
-| 3. Mispricing detection | ⚠️ | Uses executable orderbook prices and subtracts fees. But it only reads the **top of book**, never depth, and always trades 1 contract. |
-| 4. Risk & execution | ⚠️ | Limits, kill switch and limit orders exist. **Partial fills are not unwound.** If one arb leg fails, the bot only logs `"partial fill risk! Manual review needed"` (`bot/scheduler.py`). |
-| 5. Portfolio & performance | ✅ | SQLite tracks positions, fills, P&L snapshots and strategy stats, and the dashboard shows them. Uses SQLite and vanilla JS rather than the proposed Postgres, Redis and Next.js, which is fine at this scale. |
-| Paper trading | ✅ | Paper fills are instant and always succeed, so paper P&L is optimistic for taker arbs. |
-| Approve-before-trade mode | ❌ | Trading is either fully on or off. There's no queue of opportunities to approve one by one. |
-| Statistical / model-driven trading | ❌ | No fair-probability model or external data. The market maker and spike fade are heuristics, not models. |
-| Scan all markets | ❌ | Filtered to 6 categories with volume between 30k and 500k. Ladder arb is weather-only. |
+- **Fee rounding.** The fee estimate truncates where Kalshi rounds up, so thin edges are overstated by up to a cent per leg.
+- **Orphaned legs.** If one leg of an arbitrage fails to fill, the bot logs it for manual review instead of unwinding.
+- **Top of book only.** Sizing is fixed at one contract and ignores depth.
+- **Polling, not streaming.** Market data comes from REST on a 10–30 second cycle.
+- **Optimistic paper fills.** Paper orders fill instantly at the quoted price.
+- **Exhaustiveness.** Ladder arbitrage trusts Kalshi's mutually-exclusive flag and does not verify that the brackets cover every outcome.
 
-### Known issues found while writing this
+## Roadmap
 
-- **Fees are underestimated.** `calculate_taker_fee` in `bot/utils.py` truncates with `int()`, but Kalshi rounds **up**. For example, 1 contract at 50¢ is 1.75¢, which Kalshi charges as 2¢ and the bot counts as 1¢. Across an 8-bracket ladder the edge can be several cents smaller than the bot thinks. It also applies a 1.75¢/contract cap that isn't part of Kalshi's formula.
-- **Partial buy arbs are labeled "arb" but are directional bets.** Treat them as statistical trades, not riskless ones.
+1. Correct fee rounding and automatic unwinding of orphaned legs
+2. Depth-aware sizing
+3. WebSocket orderbook feed
+4. Cross-market consistency checks: flag threshold markets where a higher strike is priced above a lower one
 
-### Suggested next steps (in order)
+## Disclaimer
 
-1. Fix fee rounding (`math.ceil` on the order total).
-2. Unwind or hedge orphaned arb legs automatically.
-3. Size by orderbook depth instead of always using 1 contract.
-4. Switch orderbooks to the WebSocket feed.
-5. Add threshold-ladder monotonicity checks. Group markets by `series_ticker` and close date, parse the strike, and flag any case where P(> higher strike) > P(> lower strike). That's design item **B**.
+For research and education. Live mode places real orders with real money; use it at your own risk.
