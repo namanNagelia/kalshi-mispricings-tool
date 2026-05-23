@@ -1,11 +1,9 @@
-kalshi-python
-aiosqlite
+requests
+cryptography
 pydantic>=2.0
 pyyaml
 python-dotenv
 fastapi
 uvicorn
-sse-starlette
-websockets
 pytest
 pytest-asyncio

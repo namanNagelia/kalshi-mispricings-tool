@@ -2,17 +2,12 @@
 
 import argparse
 import asyncio
-import logging
-import os
-import signal
 import sys
-import threading
 
 import uvicorn
 
 from bot.config import load_config
 from bot.client import KalshiClientWrapper
-from bot.db import Database
 from bot.scheduler import Scheduler
 from bot.utils import setup_logging
 
@@ -29,124 +24,62 @@ def parse_args():
     )
     parser.add_argument(
         "--no-dashboard", action="store_true",
-        help="Disable the web dashboard"
+        help="Scan and log only, with no web dashboard"
     )
     return parser.parse_args()
 
 
 async def main():
     args = parse_args()
-
-    # Load config
     config = load_config(args.config)
     if args.mode:
         config.mode = args.mode
 
-    # ── Strategy selection ────────────────────────────────────────
-    strategies = {
-        "1": ("Market Maker", "market_maker"),
-        # "2": ("Ladder Arb", "ladder_arb"),   # uncomment when ready
-        # "3": ("Spike Fade", "spike_fade"),    # uncomment when ready
-    }
-
-    print("\n  Select strategy:")
-    for key, (label, _) in strategies.items():
-        print(f"    {key}) {label}")
-
-    choice = input("\n  Enter choice: ").strip()
-    if choice not in strategies:
-        print("Invalid choice. Exiting.")
-        sys.exit(1)
-
-    selected_label, selected_key = strategies[choice]
-    print(f"  → {selected_label}\n")
-
-    # Disable everything, then enable only the chosen strategy
-    config.strategies.market_maker.enabled = False
-    config.strategies.ladder_arb.enabled = False
-    config.strategies.spike_fade.enabled = False
-    setattr(getattr(config.strategies, selected_key), "enabled", True)
-
-    # Setup logging
     logger = setup_logging(config.logging.level, config.logging.file)
-    logger.info("=" * 60)
-    logger.info("Kalshi Trading Bot starting")
-    logger.info("Mode: %s | Environment: %s", config.mode, config.api.environment)
-    logger.info("=" * 60)
+    logger.info("Kalshi bot starting (mode=%s, env=%s)", config.mode, config.api.environment)
 
-    if config.mode == "live" and not config.api.api_key_id:
-        logger.error("KALSHI_API_KEY_ID not set. Create a .env file or set the env var.")
-        sys.exit(1)
-
-    # Safety confirmation for live mode
     if config.mode == "live":
-        risk = config.risk
-        print("\n" + "=" * 60)
-        print("  LIVE TRADING MODE - REAL MONEY")
-        print("=" * 60)
-        print(f"  Environment:    {config.api.environment}")
-        print(f"  Max exposure:   ${risk.max_total_exposure_cents / 100:.2f}")
-        print(f"  Daily loss cap: ${risk.max_daily_loss_cents / 100:.2f}")
-        print(f"  Min balance:    ${risk.min_balance_cents / 100:.2f}")
-        print(f"  Max per ticker: {risk.max_contracts_per_ticker} contracts")
-        print(f"  Strategy:       {selected_label}")
-        print("=" * 60)
-        confirm = input("\nType 'yes' to start live trading: ").strip().lower()
-        if confirm != "yes":
-            print("Aborted.")
-            sys.exit(0)
-        print()
+        if not config.api.api_key_id:
+            sys.exit("KALSHI_API_KEY_ID is not set. Create a .env file or set the env var.")
+        confirm_live(config)
 
-    # Initialize components
-    db = Database(config.database.path)
-    await db.init()
-
-    client = KalshiClientWrapper(config)
-    scheduler = Scheduler(config, client, db)
-
-    # Handle SIGINT
-    loop = asyncio.get_event_loop()
-    shutdown_event = asyncio.Event()
-
-    def handle_signal():
-        logger.info("Received shutdown signal")
-        shutdown_event.set()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, handle_signal)
-
-    # Start dashboard in background thread
-    dashboard_thread = None
-    if not args.no_dashboard:
-        from dashboard.app import create_app
-        app = create_app(scheduler=scheduler, db=db, config=config, main_loop=loop)
-
-        uvicorn_config = uvicorn.Config(
-            app,
-            host=config.dashboard.host,
-            port=config.dashboard.port,
-            log_level="warning",
-        )
-        server = uvicorn.Server(uvicorn_config)
-
-        dashboard_thread = threading.Thread(target=server.run, daemon=True)
-        dashboard_thread.start()
-        logger.info(
-            "Dashboard running at http://%s:%d — click Start Trading to begin",
-            config.dashboard.host, config.dashboard.port,
-        )
-
-    # Wait for shutdown signal (trading is started/stopped from dashboard UI)
-    await shutdown_event.wait()
-
-    # Graceful shutdown
-    logger.info("Initiating graceful shutdown...")
-    if scheduler.trading_active:
+    scheduler = Scheduler(config, KalshiClientWrapper(config))
+    await scheduler.start()
+    try:
+        if args.no_dashboard:
+            await asyncio.Event().wait()  # scan and log until Ctrl-C
+        else:
+            from dashboard.app import create_app
+            server = uvicorn.Server(uvicorn.Config(
+                create_app(scheduler),
+                host=config.dashboard.host,
+                port=config.dashboard.port,
+                log_level="warning",
+            ))
+            logger.info("Dashboard at http://%s:%d", config.dashboard.host, config.dashboard.port)
+            await server.serve()  # returns on Ctrl-C
+    finally:
         await scheduler.stop()
 
-    await db.close()
-    logger.info("Bot stopped cleanly")
+
+def confirm_live(config):
+    """Make the user type 'yes' before any real order can be placed."""
+    risk = config.risk
+    print("\n" + "=" * 60)
+    print("  LIVE MODE - approved trades place real orders")
+    print("=" * 60)
+    print(f"  Environment:    {config.api.environment}")
+    print(f"  Max at risk:    ${risk.max_total_exposure_cents / 100:.2f}")
+    print(f"  Loss limit:     ${risk.max_daily_loss_cents / 100:.2f}")
+    print(f"  Cash floor:     ${risk.min_balance_cents / 100:.2f}")
+    print(f"  Max per market: {risk.max_contracts_per_ticker} contracts")
+    print("=" * 60)
+    if input("\nType 'yes' to continue: ").strip().lower() != "yes":
+        sys.exit("Aborted.")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

@@ -30,7 +30,7 @@ class ApiConfig(BaseModel):
 
 
 class CapitalConfig(BaseModel):
-    starting_balance_cents: int = 5000
+    starting_balance_cents: int = 5000  # only used when no API key is set
 
 
 class RiskConfig(BaseModel):
@@ -38,7 +38,6 @@ class RiskConfig(BaseModel):
     max_daily_loss_cents: int = 1000
     min_balance_cents: int = 1000
     max_total_exposure_cents: int = 3000
-    profit_target_multiplier: float = 2.0  # sell at 2x buy price
 
 
 class MarketFilterConfig(BaseModel):
@@ -51,15 +50,11 @@ class MarketFilterConfig(BaseModel):
 
 class MarketMakerConfig(BaseModel):
     enabled: bool = True
-    scan_interval_sec: int = 10  # check often so we catch fills fast
+    scan_interval_sec: int = 10
     min_spread_cents: int = 4
     contracts_per_side: int = 1  # always 1 — inventory kills small accounts
-    max_inventory_per_market: int = 4
-    max_active_markets: int = 3  # max concurrent markets with positions/pending buys
     buy_timeout_sec: int = 120  # cancel unfilled buy after 2 minutes
-    buy_cooldown_sec: int = 600  # skip market for 10 min after canceling a stale buy
     max_days_to_expiry: int = 7  # only trade markets closing within N days (0 = no limit)
-    position_ttl_sec: int = 3600  # max hold time before forced exit (profit-taker TTL)
 
 
 class LadderArbConfig(BaseModel):
@@ -68,24 +63,13 @@ class LadderArbConfig(BaseModel):
     min_edge_cents: int = 2
     contracts_per_bracket: int = 1
     min_time_to_expiry_hours: int = 2
-    max_brackets: int = 8
-    min_ask_cents: int = 3  # skip brackets with ask below this (no liquidity)
     partial_max_brackets: int = 3  # max brackets for partial arb (top N by probability)
     categories: list[str] = ["Climate and Weather"]  # only arb these categories
-
-
-class SpikeFadeConfig(BaseModel):
-    enabled: bool = False
-    spike_threshold_cents: int = 10
-    spike_window_sec: int = 30
-    fade_size: int = 2
-    stop_loss_cents: int = 5
 
 
 class StrategiesConfig(BaseModel):
     market_maker: MarketMakerConfig = MarketMakerConfig()
     ladder_arb: LadderArbConfig = LadderArbConfig()
-    spike_fade: SpikeFadeConfig = SpikeFadeConfig()
 
 
 class DashboardConfig(BaseModel):
@@ -98,10 +82,6 @@ class LoggingConfig(BaseModel):
     file: str = "logs/bot.log"
 
 
-class DatabaseConfig(BaseModel):
-    path: str = "kalshi_bot.db"
-
-
 class BotConfig(BaseModel):
     api: ApiConfig = ApiConfig()
     mode: Literal["paper", "live"] = "paper"
@@ -111,7 +91,6 @@ class BotConfig(BaseModel):
     strategies: StrategiesConfig = StrategiesConfig()
     dashboard: DashboardConfig = DashboardConfig()
     logging: LoggingConfig = LoggingConfig()
-    database: DatabaseConfig = DatabaseConfig()
 
 
 def load_config(config_path: str = "config.yaml") -> BotConfig:

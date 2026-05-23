@@ -15,14 +15,13 @@ api:
 mode: "live"
 
 capital:
-  starting_balance_cents: 500   # $5
+  starting_balance_cents: 500   # $5, only used when no API key is set
 
 risk:
   max_contracts_per_ticker: 2     # max 2 contracts per market
   max_daily_loss_cents: 200       # $2 daily loss → kill switch
   min_balance_cents: 100          # keep $1 buffer minimum
   max_total_exposure_cents: 400   # $4 max exposure
-  profit_target_multiplier: 2.0   # sell at 2x buy price
 
 market_filters:
   categories:
@@ -39,14 +38,11 @@ market_filters:
 strategies:
   market_maker:
     enabled: true
-    scan_interval_sec: 10      # check often to catch fills fast
+    scan_interval_sec: 10
     min_spread_cents: 3        # 3c minimum spread
     contracts_per_side: 1      # always 1 — inventory kills small accounts
-    max_inventory_per_market: 2
-    max_active_markets: 3      # max concurrent markets with positions/pending buys
     buy_timeout_sec: 120       # cancel unfilled buy after 2 minutes
     max_days_to_expiry: 5      # only trade markets closing within 5 days
-    position_ttl_sec: 3600     # profit-taker TTL (1 hour)
 
   ladder_arb:
     enabled: true
@@ -54,18 +50,9 @@ strategies:
     min_edge_cents: 3          # 3c minimum edge (more conservative)
     contracts_per_bracket: 1
     min_time_to_expiry_hours: 2
-    max_brackets: 8
-    min_ask_cents: 3
     partial_max_brackets: 3    # use top 3 brackets (not all)
     categories:                # ONLY arb weather markets
       - "Climate and Weather"
-
-  spike_fade:
-    enabled: false
-    spike_threshold_cents: 10
-    spike_window_sec: 30
-    fade_size: 2
-    stop_loss_cents: 5
 
 dashboard:
   host: "127.0.0.1"
@@ -74,6 +61,3 @@ dashboard:
 logging:
   level: "INFO"
   file: "logs/bot.log"
-
-database:
-  path: "kalshi_bot.db"

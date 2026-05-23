@@ -1,9 +1,11 @@
 """Logging setup and formatting helpers."""
 
 import logging
+import math
 import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from typing import Optional
 
 EST = timezone(timedelta(hours=-5))
 
@@ -45,30 +47,23 @@ def setup_logging(level: str = "INFO", log_file: str = "logs/bot.log") -> loggin
     return logger
 
 
-def attr(obj, key: str, default=""):
-    """Get an attribute from an SDK object or dict."""
-    if isinstance(obj, dict):
-        return obj.get(key, default)
-    return getattr(obj, key, default)
+def parse_time(value) -> Optional[datetime]:
+    """Kalshi timestamp ('2026-12-28T04:59:00Z') -> aware datetime, or None."""
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
 
 
 def format_cents(cents: int) -> str:
-    """Format cents as dollar string: 5000 -> '$50.00'."""
+    """5000 -> '$50.00'."""
     return f"${cents / 100:.2f}"
 
 
-def format_price(price_cents: int) -> str:
-    """Format a price in cents: 45 -> '45c'."""
-    return f"{price_cents}c"
-
-
 def calculate_taker_fee(price_cents: int, count: int) -> int:
-    """Calculate taker fee in cents. Maker fee is always 0 with post_only.
+    """Taker fee in cents: 7% of price x (1 - price) per contract.
 
-    Taker fee = 0.07 * P * (1-P) per contract, max 1.75c/contract.
-    P is in [0,1] so price_cents/100.
+    Kalshi charges fractions of a cent. We round up to a whole cent so an
+    edge is never overstated.
     """
-    p = price_cents / 100.0
-    fee_per_contract = 0.07 * p * (1 - p) * 100  # back to cents
-    fee_per_contract = min(fee_per_contract, 1.75)
-    return int(fee_per_contract * count)
+    return math.ceil(0.07 * count * price_cents * (100 - price_cents) / 100)

@@ -1,4 +1,4 @@
-"""FastAPI app initialization."""
+"""FastAPI app for the dashboard."""
 
 from pathlib import Path
 
@@ -7,18 +7,19 @@ from fastapi.staticfiles import StaticFiles
 
 from dashboard.routes import create_router
 
+STATIC_DIR = Path(__file__).parent / "static"
 
-def create_app(scheduler=None, db=None, config=None, main_loop=None) -> FastAPI:
-    """Create and configure the FastAPI dashboard app."""
-    app = FastAPI(title="Kalshi Trading Bot Dashboard")
 
-    # Mount static files
-    static_dir = Path(__file__).parent / "static"
-    static_dir.mkdir(exist_ok=True)
-    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+def create_app(scheduler) -> FastAPI:
+    app = FastAPI(title="Kalshi bot")
 
-    # Include routes
-    router = create_router(scheduler=scheduler, db=db, config=config, main_loop=main_loop)
-    app.include_router(router)
+    @app.middleware("http")
+    async def always_revalidate(request, call_next):
+        # Without this the browser keeps showing an old script after an update.
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    app.include_router(create_router(scheduler))
     return app

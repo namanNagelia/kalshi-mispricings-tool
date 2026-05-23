@@ -1,326 +1,240 @@
-"""Kalshi SDK wrapper with rate limiting, retry, and async compatibility."""
+"""Kalshi REST client: request signing, rate limiting and retries.
+
+Kalshi's API uses fixed-point dollar strings ("0.5600") and a single order
+book quoted in YES prices with bid/ask sides. The rest of the bot works in
+whole cents and "buy YES" / "buy NO". All translation happens in this file.
+"""
 
 import asyncio
+import base64
 import logging
 import time
 import uuid
 from pathlib import Path
-from threading import Lock
-from typing import Any, Optional
+from typing import Optional
+from urllib.parse import urlparse
 
 import requests
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
 
 from bot.config import BotConfig
-from bot.models import Market, Orderbook, OrderbookLevel
+from bot.models import Orderbook, OrderbookLevel, Portfolio, Position, RestingOrder
 
 logger = logging.getLogger("kalshi_bot")
 
+MARKET_CACHE_SEC = 60
+MAX_ATTEMPTS = 5
+PAGE_PAUSE_SEC = 0.15  # public endpoints return 429 if paged any faster
+
+
+class KalshiError(Exception):
+    """An HTTP error from Kalshi. `status` is the HTTP status code."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(f"Kalshi {status}: {message}")
+        self.status = status
+
+
+def to_cents(dollars) -> int:
+    """'0.5600' -> 56."""
+    return round(float(dollars or 0) * 100)
+
+
+def to_count(fixed_point) -> int:
+    """'10.00' -> 10.
+
+    shortcut: fractional contracts round down, because the database stores
+    whole contracts. Upgrade if the bot starts trading fractional sizes.
+    """
+    return int(float(fixed_point or 0))
+
 
 class RateLimiter:
-    """Token bucket rate limiter with separate read/write budgets."""
+    """Spaces requests evenly, with separate budgets for reads and writes."""
 
     def __init__(self, reads_per_sec: int = 20, writes_per_sec: int = 10):
-        self._read_tokens = float(reads_per_sec)
-        self._write_tokens = float(writes_per_sec)
-        self._max_read = float(reads_per_sec)
-        self._max_write = float(writes_per_sec)
-        self._last_refill = time.monotonic()
-        self._lock = Lock()
-
-    def _refill(self):
-        now = time.monotonic()
-        elapsed = now - self._last_refill
-        self._read_tokens = min(self._max_read, self._read_tokens + elapsed * self._max_read)
-        self._write_tokens = min(self._max_write, self._write_tokens + elapsed * self._max_write)
-        self._last_refill = now
+        self._interval = {False: 1 / reads_per_sec, True: 1 / writes_per_sec}
+        self._next_slot = {False: 0.0, True: 0.0}
 
     def acquire(self, is_write: bool = False) -> float:
-        """Acquire a token. Returns wait time in seconds (0 if immediate)."""
-        with self._lock:
-            self._refill()
-            tokens = self._write_tokens if is_write else self._read_tokens
-            if tokens >= 1.0:
-                if is_write:
-                    self._write_tokens -= 1.0
-                else:
-                    self._read_tokens -= 1.0
-                return 0.0
-            # Calculate wait time
-            rate = self._max_write if is_write else self._max_read
-            wait = (1.0 - tokens) / rate
-            return wait
+        """Reserve the next slot. Returns how long to wait for it, in seconds."""
+        now = time.monotonic()
+        slot = max(now, self._next_slot[is_write])
+        self._next_slot[is_write] = slot + self._interval[is_write]
+        return slot - now
 
 
 class KalshiClientWrapper:
-    """Async wrapper around the kalshi_python SDK with rate limiting and retry."""
+    """Async Kalshi client. Every method returns data in the bot's own units."""
 
     def __init__(self, config: BotConfig):
         self.config = config
-        self._client = None
+        self._base_url = config.api.base_url
+        self._session = requests.Session()
+        self._private_key = None
         self._rate_limiter = RateLimiter(
             reads_per_sec=config.api.rate_limits.reads_per_sec,
             writes_per_sec=config.api.rate_limits.writes_per_sec,
         )
-        self._market_cache: dict[str, tuple[float, list]] = {}
+        self._markets: list[dict] = []
+        self._by_ticker: dict[str, dict] = {}
+        self._markets_fetched_at = 0.0
         self._market_fetch_lock = asyncio.Lock()
 
-    def _init_client(self):
-        """Lazily initialize the Kalshi SDK client."""
-        if self._client is not None:
-            return
+    # --- HTTP ---
 
-        from kalshi_python import Configuration, KalshiClient
+    def _auth_headers(self, method: str, path: str) -> dict:
+        """Sign timestamp + method + full path (no query string) with RSA-PSS."""
+        if self._private_key is None:
+            key_path = Path(self.config.api.private_key_path)
+            if not key_path.is_absolute():
+                key_path = Path(__file__).parent.parent / key_path
+            self._private_key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
 
-        cfg = Configuration(host=self.config.api.base_url)
+        timestamp = str(int(time.time() * 1000))
+        message = timestamp + method + urlparse(self._base_url).path + path
+        signature = self._private_key.sign(
+            message.encode(),
+            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),
+            hashes.SHA256(),
+        )
+        return {
+            "KALSHI-ACCESS-KEY": self.config.api.api_key_id,
+            "KALSHI-ACCESS-TIMESTAMP": timestamp,
+            "KALSHI-ACCESS-SIGNATURE": base64.b64encode(signature).decode(),
+        }
 
-        # Load private key
-        key_path = Path(self.config.api.private_key_path)
-        if not key_path.is_absolute():
-            key_path = Path(__file__).parent.parent / key_path
-        with open(key_path) as f:
-            cfg.private_key_pem = f.read()
+    def _send(self, method, path, params, body, headers):
+        """The blocking part of a request. Runs in a thread, parsing included,
+        because the market list is big and the dashboard shares the event loop."""
+        resp = self._session.request(
+            method, self._base_url + path, params=params, json=body, headers=headers, timeout=30,
+        )
+        return resp, (resp.json() if resp.ok and resp.content else {})
 
-        cfg.api_key_id = self.config.api.api_key_id
+    async def _request(self, method: str, path: str, params: Optional[dict] = None, body: Optional[dict] = None) -> dict:
+        """Send one request. Retries rate limits and server errors with backoff."""
+        is_write = method != "GET"
+        needs_auth = path.startswith("/portfolio")
 
-        self._client = KalshiClient(cfg)
-        logger.info("Kalshi client initialized (env=%s)", self.config.api.environment)
-
-    async def _call(self, method_name: str, *args, is_write: bool = False, **kwargs) -> Any:
-        """Call an SDK method with rate limiting, retry, and async wrapping."""
-        self._init_client()
-
-        max_retries = 3
-        for attempt in range(max_retries):
-            # Rate limit
-            wait = self._rate_limiter.acquire(is_write=is_write)
+        for attempt in range(MAX_ATTEMPTS):
+            wait = self._rate_limiter.acquire(is_write)
             if wait > 0:
                 await asyncio.sleep(wait)
 
-            try:
-                method = getattr(self._client, method_name)
-                result = await asyncio.to_thread(method, *args, **kwargs)
-                return result
-            except Exception as e:
-                err_str = str(e)
-                status = getattr(e, 'status', None)
+            headers = self._auth_headers(method, path) if needs_auth else {}
+            resp, data = await asyncio.to_thread(self._send, method, path, params, body, headers)
+            # A 5xx on a write may still have gone through, so only reads retry those.
+            if resp.status_code == 429 or (resp.status_code >= 500 and not is_write):
+                backoff = 2 ** attempt
+                logger.warning("Kalshi %d on %s %s, retrying in %ds", resp.status_code, method, path, backoff)
+                await asyncio.sleep(backoff)
+                continue
+            if not resp.ok:
+                raise KalshiError(resp.status_code, f"{method} {path}: {resp.text[:300]}")
+            return data
 
-                if status == 429 or '429' in err_str:
-                    backoff = (2 ** attempt) * 0.5
-                    logger.warning("Rate limited (429), backing off %.1fs (attempt %d)", backoff, attempt + 1)
-                    await asyncio.sleep(backoff)
-                    continue
+        raise KalshiError(resp.status_code, f"{method} {path}: gave up after {MAX_ATTEMPTS} attempts")
 
-                if status and status >= 500:
-                    backoff = (2 ** attempt) * 1.0
-                    logger.warning("Server error %s, backing off %.1fs (attempt %d)", status, backoff, attempt + 1)
-                    await asyncio.sleep(backoff)
-                    continue
+    async def _get_all_pages(self, path: str, key: str, params: dict) -> list[dict]:
+        """Follow the cursor until the list under `key` is exhausted."""
+        items = []
+        params = dict(params)
+        while True:
+            data = await self._request("GET", path, params=params)
+            items.extend(data.get(key) or [])
+            if not data.get("cursor"):
+                return items
+            params["cursor"] = data["cursor"]
+            await asyncio.sleep(PAGE_PAUSE_SEC)
 
-                raise
-
-        raise RuntimeError(f"Max retries exceeded for {method_name}")
-
-    # --- Market data methods ---
-
-    async def get_markets(
-        self,
-        series_ticker: Optional[str] = None,
-        event_ticker: Optional[str] = None,
-        status: str = "open",
-        limit: int = 100,
-        cursor: Optional[str] = None,
-    ) -> dict:
-        kwargs = {"limit": limit, "status": status}
-        if series_ticker:
-            kwargs["series_ticker"] = series_ticker
-        if event_ticker:
-            kwargs["event_ticker"] = event_ticker
-        if cursor:
-            kwargs["cursor"] = cursor
-        return await self._call("get_markets", **kwargs)
+    # --- Market data ---
 
     async def get_all_markets_via_events(
         self,
         categories: Optional[set[str]] = None,
         status: str = "open",
     ) -> list[dict]:
-        """Fetch all markets via the events endpoint with nested markets.
+        """Every open market, fetched through /events with nested markets.
 
-        This is ~50x faster than paginating /markets directly (19 pages vs 1000+).
-        Events include category info so we can filter client-side.
-        Results cached for 60 seconds with an asyncio lock for dedup.
+        Far fewer pages than listing /markets, and each event carries the
+        category and mutually-exclusive flag we filter on. Cached for a minute.
         """
-        cache_key = f"events:{status}"
-
-        # Fast path: check cache without lock
-        now = time.monotonic()
-        if cache_key in self._market_cache:
-            cached_time, cached_data = self._market_cache[cache_key]
-            if now - cached_time < 60:
-                if categories:
-                    return [m for m in cached_data if m.get("_category") in categories]
-                return cached_data
-
         async with self._market_fetch_lock:
-            now = time.monotonic()
-            if cache_key in self._market_cache:
-                cached_time, cached_data = self._market_cache[cache_key]
-                if now - cached_time < 60:
-                    if categories:
-                        return [m for m in cached_data if m.get("_category") in categories]
-                    return cached_data
+            if not self._markets or time.monotonic() - self._markets_fetched_at > MARKET_CACHE_SEC:
+                events = await self._get_all_pages(
+                    "/events", "events",
+                    {"status": status, "limit": 200, "with_nested_markets": "true"},
+                )
+                self._markets = [
+                    _normalize_market(market, event)
+                    for event in events
+                    for market in event.get("markets") or []
+                ]
+                self._by_ticker = {m["ticker"]: m for m in self._markets}
+                self._markets_fetched_at = time.monotonic()
+                logger.info("Fetched %d markets from %d events", len(self._markets), len(events))
 
-            base_url = self.config.api.base_url
+        if categories:
+            return [m for m in self._markets if m["_category"] in categories]
+        return self._markets
 
-            def _fetch_all():
-                import time as _time
-                session = requests.Session()
-                all_markets = []
-                cursor = None
-                page = 0
-                while True:
-                    params = {"status": status, "limit": 200, "with_nested_markets": "true"}
-                    if cursor:
-                        params["cursor"] = cursor
-
-                    for attempt in range(8):
-                        resp = session.get(f"{base_url}/events", params=params)
-                        if resp.status_code == 429:
-                            wait = 2.0 * (2 ** attempt)
-                            logger.warning("429 on events page %d, backing off %.0fs (attempt %d/8)", page, wait, attempt + 1)
-                            _time.sleep(wait)
-                            continue
-                        resp.raise_for_status()
-                        break
-                    else:
-                        raise RuntimeError(f"Too many 429s paginating events (page {page})")
-
-                    data = resp.json()
-                    for event in data.get("events", []):
-                        cat = event.get("category", "")
-                        evt_ticker = event.get("event_ticker", "")
-                        ser_ticker = event.get("series_ticker", "")
-                        mutually_exclusive = event.get("mutually_exclusive", False)
-                        for m in event.get("markets", []):
-                            # Inject event-level metadata into each market
-                            m["_category"] = cat
-                            m["_mutually_exclusive"] = mutually_exclusive
-                            # Set standard fields if missing from nested data
-                            m.setdefault("event_ticker", evt_ticker)
-                            m.setdefault("series_ticker", ser_ticker)
-                            m["_series_ticker"] = ser_ticker
-                            all_markets.append(m)
-
-                    cursor = data.get("cursor")
-                    page += 1
-                    if not cursor:
-                        break
-                    _time.sleep(0.15)
-                return all_markets
-
-            result = await asyncio.to_thread(_fetch_all)
-            self._market_cache[cache_key] = (time.monotonic(), result)
-            logger.info("Fetched %d markets from events in %d pages", len(result), page if 'page' in dir() else len(result) // 200 + 1)
-
-            if categories:
-                filtered = [m for m in result if m.get("_category") in categories]
-                logger.info("Filtered to %d markets in categories: %s", len(filtered), categories)
-                return filtered
-            return result
+    def market(self, ticker: str) -> Optional[dict]:
+        """A market from the last scan, if it was in it."""
+        return self._by_ticker.get(ticker)
 
     async def get_market_orderbook(self, ticker: str, depth: int = 10) -> Orderbook:
-        """Fetch orderbook via direct HTTP (SDK has a parsing bug with yes/no fields)."""
-        wait = self._rate_limiter.acquire(is_write=False)
-        if wait > 0:
-            await asyncio.sleep(wait)
+        """Resting bids on each side. A YES ask is a NO bid at 100 minus the price."""
+        data = await self._request("GET", f"/markets/{ticker}/orderbook", params={"depth": depth})
+        book = data.get("orderbook_fp") or {}
 
-        base_url = self.config.api.base_url
-
-        def _fetch():
-            import time as _time
-            for attempt in range(4):
-                resp = requests.get(f"{base_url}/markets/{ticker}/orderbook", params={"depth": depth})
-                if resp.status_code == 429:
-                    _time.sleep(1.0 * (2 ** attempt))
-                    continue
-                resp.raise_for_status()
-                return resp.json()
-            raise RuntimeError(f"429 fetching orderbook for {ticker}")
-
-        data = await asyncio.to_thread(_fetch)
-        ob = data.get("orderbook", {}) or {}
-
-        def parse_levels(raw_list) -> list[OrderbookLevel]:
-            if not raw_list:
-                return []
-            levels = []
-            for entry in raw_list:
-                if isinstance(entry, (list, tuple)) and len(entry) >= 2:
-                    levels.append(OrderbookLevel(price=int(entry[0]), quantity=int(entry[1])))
-            return levels
+        def levels(raw) -> list[OrderbookLevel]:
+            return [OrderbookLevel(price=to_cents(price), quantity=to_count(size)) for price, size in raw or []]
 
         return Orderbook(
             ticker=ticker,
-            yes_bids=parse_levels(ob.get("yes") or []),
-            no_bids=parse_levels(ob.get("no") or []),
+            yes_bids=levels(book.get("yes_dollars")),
+            no_bids=levels(book.get("no_dollars")),
         )
 
-    async def get_series(self, category: Optional[str] = None) -> list:
-        """Get series, optionally filtered by category. Uses direct HTTP since SDK doesn't support category filter."""
+    # --- Portfolio ---
 
-        async def _fetch():
-            wait = self._rate_limiter.acquire(is_write=False)
-            if wait > 0:
-                await asyncio.sleep(wait)
-            params = {}
-            if category:
-                params["category"] = category
-            url = f"{self.config.api.base_url}/series"
-            resp = await asyncio.to_thread(requests.get, url, params=params)
-            resp.raise_for_status()
-            return resp.json().get("series", [])
+    async def get_portfolio(self) -> Portfolio:
+        """Balance, open positions and resting orders, straight from Kalshi."""
+        balance, positions, orders = await asyncio.gather(
+            self._request("GET", "/portfolio/balance"),
+            self._get_all_pages("/portfolio/positions", "market_positions", {"limit": 200}),
+            self._get_all_pages("/portfolio/orders", "orders", {"status": "resting", "limit": 200}),
+        )
+        return Portfolio(
+            balance_cents=balance["balance"],
+            positions=[
+                Position(
+                    ticker=p["ticker"],
+                    # Kalshi signs the count: positive is YES, negative is NO.
+                    side="yes" if float(p["position_fp"]) > 0 else "no",
+                    count=abs(to_count(p["position_fp"])),
+                    cost_cents=to_cents(p["market_exposure_dollars"]),
+                    realized_pnl_cents=to_cents(p["realized_pnl_dollars"]),
+                )
+                for p in positions
+                if to_count(p["position_fp"]) != 0
+            ],
+            orders=[
+                RestingOrder(
+                    order_id=o["order_id"],
+                    ticker=o["ticker"],
+                    side=o["outcome_side"],
+                    price_cents=to_cents(o[f"{o['outcome_side']}_price_dollars"]),
+                    remaining=to_count(o["remaining_count_fp"]),
+                    created_at=o["created_time"],
+                )
+                for o in orders
+            ],
+        )
 
-        return await _fetch()
-
-    async def get_event(self, event_ticker: str) -> dict:
-        return await self._call("get_event", event_ticker=event_ticker)
-
-    # --- Portfolio methods ---
-
-    async def get_balance(self) -> int:
-        """Get account balance in cents."""
-        result = await self._call("get_balance")
-        if hasattr(result, 'balance'):
-            return result.balance
-        return result.get("balance", 0)
-
-    async def get_positions(self, settlement_status: str = "unsettled") -> list:
-        result = await self._call("get_positions", settlement_status=settlement_status)
-        if hasattr(result, 'market_positions'):
-            return result.market_positions
-        return result.get("market_positions", [])
-
-    async def get_orders(self, status: Optional[str] = None, ticker: Optional[str] = None) -> list:
-        kwargs = {}
-        if status:
-            kwargs["status"] = status
-        if ticker:
-            kwargs["ticker"] = ticker
-        result = await self._call("get_orders", **kwargs)
-        if hasattr(result, 'orders'):
-            return result.orders
-        return result.get("orders", [])
-
-    async def get_fills(self, ticker: Optional[str] = None, limit: int = 100) -> list:
-        kwargs = {"limit": limit}
-        if ticker:
-            kwargs["ticker"] = ticker
-        result = await self._call("get_fills", **kwargs)
-        if hasattr(result, 'fills'):
-            return result.fills
-        return result.get("fills", [])
-
-    # --- Order methods ---
+    # --- Orders ---
 
     async def create_order(
         self,
@@ -332,27 +246,52 @@ class KalshiClientWrapper:
         post_only: bool = True,
         client_order_id: Optional[str] = None,
     ) -> dict:
-        if client_order_id is None:
-            client_order_id = str(uuid.uuid4())
+        """Place a limit order. Returns order_id, filled and remaining counts.
 
-        kwargs = dict(
-            ticker=ticker,
-            action=action,
-            side=side,
-            type="limit",
-            count=count,
-            client_order_id=client_order_id,
-        )
-        if side == "yes":
-            kwargs["yes_price"] = price_cents
-        else:
-            kwargs["no_price"] = price_cents
+        Post-only orders rest on the book. Anything else is a taker order and is
+        sent immediate-or-cancel, so an unfilled arbitrage leg never lingers.
+        """
+        # One book, quoted in YES prices: buying NO at 30c is asking YES at 70c.
+        wants_yes = (side == "yes") == (action == "buy")
+        yes_price = price_cents if side == "yes" else 100 - price_cents
 
-        result = await self._call("create_order", is_write=True, **kwargs)
-        return result
+        data = await self._request("POST", "/portfolio/events/orders", body={
+            "ticker": ticker,
+            # Rate-limit retries reuse this id, so they cannot place a second order.
+            "client_order_id": client_order_id or str(uuid.uuid4()),
+            "side": "bid" if wants_yes else "ask",
+            "count": f"{count}.00",
+            "price": f"{yes_price / 100:.4f}",
+            "time_in_force": "good_till_canceled" if post_only else "immediate_or_cancel",
+            "post_only": post_only,
+            "self_trade_prevention_type": "taker_at_cross",
+        })
+        return {
+            "order_id": data["order_id"],
+            "filled": to_count(data.get("fill_count")),
+            "remaining": to_count(data.get("remaining_count")),
+        }
 
-    async def cancel_order(self, order_id: str) -> dict:
-        return await self._call("cancel_order", order_id=order_id, is_write=True)
+    async def cancel_order(self, order_id: str, ticker: str) -> None:
+        """Cancel a resting order. Kalshi needs the ticker to find the order's shard."""
+        await self._request("DELETE", f"/portfolio/events/orders/{order_id}", params={"market_ticker": ticker})
 
-    async def batch_cancel_orders(self, order_ids: list[str]) -> dict:
-        return await self._call("batch_cancel_orders", order_ids=order_ids, is_write=True)
+
+def _normalize_market(market: dict, event: dict) -> dict:
+    """Add cent prices, whole-contract volumes and event metadata to a raw market."""
+    market["title"] = market.get("title", "").replace("**", "")  # Kalshi bolds words with markdown
+    market["yes_bid"] = to_cents(market.get("yes_bid_dollars"))
+    market["yes_ask"] = to_cents(market.get("yes_ask_dollars"))
+    market["volume"] = to_count(market.get("volume_fp"))
+    market["open_interest"] = to_count(market.get("open_interest_fp"))
+    # shortcut: the bot prices in whole cents, so strategies skip sub-cent markets.
+    # Upgrade if those markets become worth trading.
+    market["_whole_cents"] = market.get("price_level_structure", "linear_cent") == "linear_cent"
+    market.setdefault("event_ticker", event.get("event_ticker", ""))
+    market["_series_ticker"] = event.get("series_ticker", "")
+    market["_event_title"] = event.get("title", "")
+    # Kalshi ignores the middle part of the path, which is normally a readable slug.
+    market["_url"] = f"https://kalshi.com/markets/{event.get('series_ticker', '')}/x/{market['event_ticker']}".lower()
+    market["_category"] = event.get("category", "")
+    market["_mutually_exclusive"] = event.get("mutually_exclusive", False)
+    return market

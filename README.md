@@ -1,104 +1,58 @@
-# Kalshi Mispricings Tool
+# kalshi mispricings tool
 
-An async Python trading bot for [Kalshi](https://kalshi.com) prediction markets. It scans live markets for structural mispricings, trades them through a risk-checked order pipeline, and streams everything to a local dashboard. It runs in **paper mode** (simulated fills) or **live mode** (real orders).
+a python bot that scans [kalshi](https://kalshi.com) for prices that don't add up and shows them on a local dashboard. it never trades on its own. you hit trade or skip, and it only sends an order after a risk check.
 
-```
-                 ┌──────────────┐
- Kalshi REST ──▶ │    client    │  rate-limited, cached market + orderbook reads
-                 └──────┬───────┘
-                        ▼
-                 ┌──────────────┐     ┌────────────┐
-                 │  strategies  │ ──▶ │    risk    │  position caps, exposure,
-                 └──────────────┘     └─────┬──────┘  daily loss, kill switch
-                                            ▼
-                 ┌──────────────┐     ┌────────────┐
-                 │  dashboard   │ ◀── │   orders   │  paper or live execution,
-                 │ FastAPI + SSE│     │  + SQLite  │  reconciliation, P&L
-                 └──────────────┘     └────────────┘
-```
+no database. positions and resting orders are read straight from your kalshi account.
 
-## Strategies
+## strategies
 
-**Ladder arbitrage** — `bot/strategies/ladder_arb.py`
+### wide spreads (market maker)
 
-Kalshi lists some events as a set of mutually exclusive brackets (for example, tomorrow's high temperature in NYC), where exactly one bracket settles at $1. The strategy reads every bracket's orderbook and looks for two conditions after taker fees:
+`bot/strategies/market_maker.py`
 
-- the YES asks sum to **less than 100¢** → buy YES on every bracket and lock in the difference
-- the YES bids sum to **more than 100¢** → buy NO on every bracket
+looks for markets with a wide gap between the bid and the ask that close within 5 days.
 
-When the full set does not qualify it can fall back to the top N brackets. A partial sell is still riskless; a partial buy is a directional bet and is treated as one.
+- if you approve one, it posts a bid 1 cent above the best bid
+- when that fills, it offers the contract back at the ask
+- if the bid sits unfilled for 2 minutes, it cancels
 
-**Market maker** — `bot/strategies/market_maker.py`
+both orders rest on the book, so neither pays a taker fee. the profit is the spread.
 
-Finds markets with a wide spread that close within a few days, posts a post-only bid one cent inside the best bid, and quotes the ask once filled. Orders are cancelled on timeout, when the spread closes, or when outbid. Post-only orders pay no maker fee.
+### ladders (arbitrage)
 
-**Spike fade** — `bot/strategies/spike_fade.py`
+`bot/strategies/ladder_arb.py`
 
-Polls a watchlist and fades sharp moves over a short window. Disabled by default.
+some events are a set of brackets where only one can win, like tomorrow's high temp in nyc. the winner pays $1, so the prices should add up to about $1. when they don't:
 
-## How it works
+- yes on every bracket costs less than $1 total → buy them all
+- the yes bids add up to more than $1 → buy no on each of those
 
-| Layer | File | What it does |
-|---|---|---|
-| Data | `bot/client.py` | Pulls markets through the nested events endpoint (far fewer pages than listing markets), caches them for 60 seconds, and throttles reads and writes with a token bucket. |
-| Risk | `bot/risk.py` | Checks every order against per-market contract caps, total exposure, minimum balance and a daily loss limit. Breaching the loss limit trips a kill switch that persists across restarts. |
-| Execution | `bot/order_manager.py`, `bot/scheduler.py` | Each strategy runs its own loop. Arbitrage legs are grouped by event and risk-checked as a unit. A profit-taking loop exits at a target multiple or after a time limit, and a reconciliation loop syncs orders and fills with the exchange. |
-| Storage | `bot/db.py`, `migrations/` | SQLite holds orders, fills, positions, P&L snapshots, per-strategy stats and risk events. |
-| Dashboard | `dashboard/` | FastAPI app with a server-sent-events stream. Shows positions, orders, fills, P&L and risk events, with start/stop and kill-switch controls. |
+the edge is counted after taker fees, and it needs at least 3 cents to show up. an event only counts if every bracket is open and tradable, so a missing bracket can't fake a mispricing.
 
-## Quick start
+## run it
 
-Requires Python 3.10+ and a Kalshi API key (key ID plus RSA private key).
+needs python 3.10+ and a kalshi api key.
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env              # set KALSHI_API_KEY_ID
+cp .env.example .env          # set KALSHI_API_KEY_ID
+python run.py --mode paper    # dry run
+python run.py --mode live     # real orders, real money
 ```
 
-In `config.yaml`, point `api.private_key_path` at your private key file and check `mode` and `api.environment` before you run anything. **Start with `mode: paper`.**
+point `api.private_key_path` in `config.yaml` at your key file, then open `http://127.0.0.1:8000`. the risk limits and strategy thresholds live in `config.yaml` too.
 
-```bash
-python run.py --mode paper        # pick a strategy at the prompt
-```
+`pytest` runs the tests. none of them touch the network.
 
-Then open `http://127.0.0.1:8000` and press **Start Trading**.
+## roadmap
 
-Useful flags: `--config <path>` to use another config file, `--no-dashboard` to run headless.
+- unwind a ladder when one leg doesn't fill. right now it stops and tells you
+- check that a ladder's brackets cover every outcome instead of trusting kalshi's flag
+- streaming prices over websocket instead of polling every 10 to 30 seconds
+- exact sub-cent fees, so thin edges stop getting rounded away
+- remember skipped opportunities and managed bids across restarts
+- more strategies
 
-## Configuration
+## disclaimer
 
-Everything is in `config.yaml`:
-
-- `capital`, `risk` — bankroll, per-market caps, exposure limit, daily loss limit, profit target
-- `market_filters` — categories and the volume band to scan
-- `strategies.*` — per-strategy thresholds such as minimum edge, minimum spread, scan interval and timeouts
-
-## Tests
-
-```bash
-pytest
-```
-
-48 tests cover the ladder arbitrage maths, market-maker order logic, the order manager and the risk checks.
-
-## Limitations
-
-This is a working research bot, not a finished trading system. Known gaps:
-
-- **Fee rounding.** The fee estimate truncates where Kalshi rounds up, so thin edges are overstated by up to a cent per leg.
-- **Orphaned legs.** If one leg of an arbitrage fails to fill, the bot logs it for manual review instead of unwinding.
-- **Top of book only.** Sizing is fixed at one contract and ignores depth.
-- **Polling, not streaming.** Market data comes from REST on a 10–30 second cycle.
-- **Optimistic paper fills.** Paper orders fill instantly at the quoted price.
-- **Exhaustiveness.** Ladder arbitrage trusts Kalshi's mutually-exclusive flag and does not verify that the brackets cover every outcome.
-
-## Roadmap
-
-1. Correct fee rounding and automatic unwinding of orphaned legs
-2. Depth-aware sizing
-3. WebSocket orderbook feed
-4. Cross-market consistency checks: flag threshold markets where a higher strike is priced above a lower one
-
-## Disclaimer
-
-For research and education. Live mode places real orders with real money; use it at your own risk.
+for research and learning. live mode uses real money, so use it at your own risk.

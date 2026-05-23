@@ -1,419 +1,290 @@
-"""Async orchestrator: strategy loops, reconciliation, PnL snapshots, profit-taking."""
+"""The bot's main loop: scan for opportunities, wait for approval, then trade.
+
+Strategies only ever propose. An order is sent when an opportunity is approved
+from the dashboard, with one exception: after an approved market-maker bid
+fills, the bot quotes the exit itself.
+
+Nothing is stored locally. Positions and orders are read from Kalshi.
+"""
 
 import asyncio
 import logging
-import signal
-from collections import defaultdict
+import time
+from collections import deque
 from datetime import datetime, timezone
 from typing import Optional
 
 from bot.client import KalshiClientWrapper
 from bot.config import BotConfig
-from bot.db import Database
-from bot.models import StrategySignal
-from bot.order_manager import OrderManager
+from bot.models import Opportunity, Portfolio, StrategySignal
 from bot.risk import RiskManager
 from bot.strategies import get_enabled_strategies
-from bot.strategies.base import BaseStrategy
-from bot.utils import calculate_taker_fee
+from bot.strategies.market_maker import MarketMakerStrategy
+from bot.utils import format_cents
 
 logger = logging.getLogger("kalshi_bot")
 
+PORTFOLIO_REFRESH_SEC = 5
+# A new order can take a moment to show up in Kalshi's order list.
+SETTLE_SEC = 30
+
 
 class Scheduler:
-    """Orchestrates strategy loops, reconciliation, and PnL tracking."""
-
-    def __init__(self, config: BotConfig, client: KalshiClientWrapper, db: Database):
+    def __init__(self, config: BotConfig, client: KalshiClientWrapper):
         self.config = config
         self.client = client
-        self.db = db
-        self.risk = RiskManager(config, db)
-        self.order_manager = OrderManager(config, client, db)
-        self.strategies: list[BaseStrategy] = []
-        self._running = False
-        self._tasks: list[asyncio.Task] = []
-        self._balance_cents: int = config.capital.starting_balance_cents
-        self.manual_tickers: set[str] = set()
+        self.live = config.mode == "live"
+        self.has_account = bool(config.api.api_key_id)
+        self.risk = RiskManager(config)
+        self.strategies = [cls(config, client) for cls in get_enabled_strategies(config)]
 
-    @property
-    def trading_active(self) -> bool:
-        return self._running
+        self.opportunities: dict[str, Opportunity] = {}
+        self.portfolio = Portfolio(balance_cents=config.capital.starting_balance_cents)
+        self.activity: deque[dict] = deque(maxlen=100)
+
+        self._skipped: set[str] = set()
+        self._managed: dict[str, float] = {}  # market-maker ticker -> when its bid was placed
+        self._start_equity: Optional[int] = None
+        self._account_error = ""
+        self._tasks: list[asyncio.Task] = []
+
+    # --- lifecycle ---
 
     async def start(self):
-        """Initialize and start all loops."""
-        logger.info("Starting scheduler (mode=%s, env=%s)", self.config.mode, self.config.api.environment)
-
-        # Initialize strategies
-        enabled_classes = get_enabled_strategies(self.config)
-        for cls in enabled_classes:
-            strategy = cls(self.config, self.client, self.db)
-            strategy.order_manager = self.order_manager
-            strategy.scheduler = self
-            self.strategies.append(strategy)
-            logger.info("Loaded strategy: %s (interval=%ds)", strategy.name, strategy.update_interval())
-
-        self._running = True
-
-        # Fetch initial balance in live mode
-        if self.config.mode == "live":
-            try:
-                self._balance_cents = await self.client.get_balance()
-                logger.info("Initial balance: %dc", self._balance_cents)
-            except Exception as e:
-                logger.warning("Failed to fetch initial balance: %s (using config default)", e)
-
-        # Record initial PnL snapshot
-        await self.db.insert_pnl_snapshot(
-            balance_cents=self._balance_cents,
-            equity_cents=self._balance_cents,
-        )
-
-        # Start loops
+        logger.info("Starting (mode=%s, env=%s)", self.config.mode, self.config.api.environment)
         for strategy in self.strategies:
-            task = asyncio.create_task(
-                self._strategy_loop(strategy),
-                name=f"strategy-{strategy.name}",
-            )
-            self._tasks.append(task)
-
-        self._tasks.append(asyncio.create_task(
-            self._reconciliation_loop(), name="reconciliation"
-        ))
-        self._tasks.append(asyncio.create_task(
-            self._pnl_loop(), name="pnl-snapshot"
-        ))
-        self._tasks.append(asyncio.create_task(
-            self._profit_taking_loop(), name="profit-taker"
-        ))
-
-        logger.info("Scheduler started with %d strategies", len(self.strategies))
+            self._tasks.append(asyncio.create_task(self._scan_loop(strategy)))
+        if self.has_account:
+            self._tasks.append(asyncio.create_task(self._account_loop()))
 
     async def stop(self):
-        """Gracefully shut down: cancel orders, stop loops."""
-        if not self._running:
-            return
-        logger.info("Shutting down scheduler...")
-        self._running = False
-
-        # Cancel all resting orders
-        try:
-            await self.order_manager.cancel_all_orders()
-        except Exception as e:
-            logger.error("Error canceling orders on shutdown: %s", e)
-
-        # Cleanup strategies
-        for strategy in self.strategies:
-            try:
-                await strategy.cleanup()
-            except Exception as e:
-                logger.error("Error cleaning up %s: %s", strategy.name, e)
-
-        # Cancel async tasks
+        """Stop the loops. Resting orders are left on Kalshi; cancel them from the dashboard."""
         for task in self._tasks:
             task.cancel()
-
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
-
+        await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
-        self.strategies.clear()
-        logger.info("Scheduler stopped")
+        logger.info("Stopped")
 
-    async def _strategy_loop(self, strategy: BaseStrategy):
-        """Run a single strategy in a loop."""
-        while self._running:
+    # --- loops ---
+
+    async def _scan_loop(self, strategy):
+        while True:
             try:
-                # Check kill switch
-                if await self.risk.is_kill_switch_active():
-                    logger.debug("Kill switch active, skipping %s", strategy.name)
-                    await asyncio.sleep(strategy.update_interval())
-                    continue
-
-                # Reconcile fills before generating signals so positions are up-to-date
-                if self.config.mode == "live":
-                    try:
-                        await self.order_manager.reconcile_fills()
-                    except Exception as e:
-                        logger.error("Pre-scan fill reconciliation failed: %s", e)
-
-                # Generate signals
-                signals = await strategy.generate_signals()
-
-                # Ladder arb needs all-or-nothing execution per event
-                if strategy.name == "ladder_arb" and signals:
-                    await self._execute_arb_signals(signals)
-                else:
-                    # Standard signal-by-signal execution
-                    for signal in signals:
-                        is_valid, reason = await self.risk.validate_signal(signal, self._balance_cents)
-                        if not is_valid:
-                            logger.info("Signal rejected [%s]: %s", strategy.name, reason)
-                            continue
-
-                        order_id, netting_payout = await self.order_manager.submit_order(signal)
-                        if order_id and self.config.mode == "paper":
-                            self._update_paper_balance(signal, netting_payout)
-
-            except asyncio.CancelledError:
-                break
+                found = await strategy.scan()
+                held = {p.ticker for p in self.portfolio.positions} | {o.ticker for o in self.portfolio.orders}
+                fresh = {
+                    o.id: o for o in found
+                    if o.id not in self._skipped and not held & {leg.ticker for leg in o.legs}
+                }
+                others = {k: o for k, o in self.opportunities.items() if o.strategy != strategy.name}
+                self.opportunities = others | fresh
+                logger.info("%s: %s", strategy.label, strategy.last_scan)
             except Exception as e:
-                logger.error("Strategy %s error: %s", strategy.name, e, exc_info=True)
-
+                strategy.last_scan = f"Scan failed: {e}"
+                logger.error("%s scan failed: %s", strategy.name, e, exc_info=True)
             await asyncio.sleep(strategy.update_interval())
 
-    async def _execute_arb_signals(self, signals: list[StrategySignal]):
-        """Execute arb signals with all-or-nothing semantics per event.
+    async def _account_loop(self):
+        """Keep the portfolio current, enforce the loss limit, manage approved bids."""
+        while True:
+            try:
+                await self._refresh_portfolio()
+                if self.live:
+                    await self._manage_market_maker()
+            except Exception as e:
+                self._account_error = str(e)
+                logger.error("Account refresh failed: %s", e)
+            await asyncio.sleep(PORTFOLIO_REFRESH_SEC)
 
-        Groups signals by event_ticker. For each group:
-        1. Validate ALL signals against risk limits
-        2. Submit ALL signals
-        3. If any submission fails in live mode, log warning (partial fill risk)
-        """
-        arb_groups: dict[str, list[StrategySignal]] = defaultdict(list)
-        for signal in signals:
-            arb_groups[signal.event_ticker].append(signal)
+    async def _refresh_portfolio(self):
+        self.portfolio = await self.client.get_portfolio()
+        self._account_error = ""
+        if self._start_equity is None:
+            self._start_equity = self.portfolio.equity_cents
+            self.risk.exposure_at_start_cents = self.portfolio.exposure_cents
 
-        for event_ticker, group_signals in arb_groups.items():
-            # Validate ALL signals in the group first
-            all_valid = True
-            for signal in group_signals:
-                is_valid, reason = await self.risk.validate_signal(signal, self._balance_cents)
-                if not is_valid:
-                    logger.info("Arb group %s rejected: %s", event_ticker, reason)
-                    all_valid = False
-                    break
+        was_paused = self.risk.paused
+        self.risk.check_loss(self._start_equity, self.portfolio)
+        if self.risk.paused and not was_paused:
+            self._note(f"Paused trading: {self.risk.paused_because}", "warn")
 
-            if not all_valid:
-                continue
+    async def _manage_market_maker(self):
+        """Quote the exit once an approved bid fills; cancel bids that sat too long."""
+        maker = next((s for s in self.strategies if isinstance(s, MarketMakerStrategy)), None)
+        timeout = self.config.strategies.market_maker.buy_timeout_sec
+        now = datetime.now(timezone.utc)
 
-            # Submit all signals in the group
-            submitted_ids = []
-            failed = False
-            for signal in group_signals:
-                order_id, netting_payout = await self.order_manager.submit_order(signal)
-                if order_id:
-                    submitted_ids.append(order_id)
-                    if self.config.mode == "paper":
-                        self._update_paper_balance(signal, netting_payout)
+        for ticker, placed_at in list(self._managed.items()):
+            position = self.portfolio.position(ticker)
+            orders = self.portfolio.orders_for(ticker)
+            bids = [o for o in orders if o.side == "yes"]
+            exits = [o for o in orders if o.side == "no"]
+
+            for order in bids:
+                if (now - order.created_at).total_seconds() > timeout:
+                    await self.client.cancel_order(order.order_id, ticker)
+                    self._note(f"Cancelled bid on {ticker}: unfilled after {timeout}s")
+
+            if position and position.side == "yes" and not exits and not self.risk.paused:
+                book = await self.client.get_market_orderbook(ticker)
+                await self._place(maker.exit_quote(position, book))
+
+            if not position and not orders and time.monotonic() - placed_at > SETTLE_SEC:
+                del self._managed[ticker]
+
+    # --- actions from the dashboard ---
+
+    async def trade(self, opportunity_id: str) -> str:
+        """Approve an opportunity: re-price it, check risk, place its orders."""
+        opportunity = self.opportunities.pop(opportunity_id, None)
+        if opportunity is None:
+            return self._note("That opportunity is no longer on the list", "warn")
+
+        strategy = next(s for s in self.strategies if s.name == opportunity.strategy)
+        try:
+            opportunity = await strategy.refresh(opportunity)
+        except Exception as e:
+            return self._note(f"Not placed: could not re-check prices ({e})", "warn")
+        if opportunity is None:
+            return self._note("Not placed: prices moved and the opportunity is gone", "warn")
+
+        if self.has_account:
+            await self._refresh_portfolio()
+        refusal = self.risk.check(opportunity.legs, self.portfolio)
+        if refusal:
+            return self._note(f"Not placed: {refusal}", "warn")
+
+        done = 0
+        for leg in opportunity.legs:
+            if not await self._place(leg):
+                break
+            done += 1
+
+        if done < len(opportunity.legs) and len(opportunity.legs) > 1:
+            return self._note(
+                f"Only {done} of {len(opportunity.legs)} legs filled on {opportunity.title}. "
+                "The set is incomplete: review it on Kalshi.", "bad",
+            )
+        if done and opportunity.kind == "spread" and self.live:
+            self._managed[opportunity.legs[0].ticker] = time.monotonic()
+        return self.activity[0]["text"]  # the outcome of the last order sent
+
+    def skip(self, opportunity_id: str):
+        """Hide an opportunity until the bot restarts."""
+        self._skipped.add(opportunity_id)
+        self.opportunities.pop(opportunity_id, None)
+
+    async def cancel_order(self, order_id: str) -> str:
+        order = next((o for o in self.portfolio.orders if o.order_id == order_id), None)
+        if order is None:
+            return self._note("That order is no longer resting", "warn")
+        await self.client.cancel_order(order.order_id, order.ticker)
+        self._managed.pop(order.ticker, None)
+        await self._refresh_portfolio()
+        return self._note(f"Cancelled order on {order.ticker}")
+
+    async def pause(self) -> str:
+        """Stop placing orders and cancel every order resting on the account."""
+        self.risk.pause("paused from the dashboard")
+        self._managed.clear()
+        for order in self.portfolio.orders:
+            try:
+                await self.client.cancel_order(order.order_id, order.ticker)
+            except Exception as e:
+                self._note(f"Could not cancel order on {order.ticker}: {e}", "bad")
+        if self.has_account:
+            await self._refresh_portfolio()
+        return self._note("Paused trading and cancelled all resting orders", "warn")
+
+    def resume(self) -> str:
+        self.risk.resume()
+        return self._note("Resumed trading")
+
+    # --- helpers ---
+
+    async def _place(self, signal: StrategySignal) -> bool:
+        """Send one order. True if it is resting or filled in full."""
+        what = f"{signal.count} {signal.side.upper()} at {signal.price_cents}c on {signal.ticker}"
+        if not self.live:
+            self._note(f"Dry run, nothing sent: buy {what}")
+            return True
+        try:
+            result = await self.client.create_order(
+                ticker=signal.ticker,
+                action=signal.action,
+                side=signal.side,
+                count=signal.count,
+                price_cents=signal.price_cents,
+                post_only=signal.post_only,
+            )
+        except Exception as e:
+            self._note(f"Kalshi rejected buy {what}: {e}", "bad")
+            return False
+
+        if result["remaining"]:
+            self._note(f"Resting: buy {what}")
+            return True
+        if result["filled"] == signal.count:
+            self._note(f"Filled: bought {what}", "good")
+            return True
+        self._note(f"Filled {result['filled']} of {signal.count}: buy {what}", "bad")
+        return False
+
+    def _note(self, text: str, level: str = "info") -> str:
+        """Record something for the dashboard's activity list."""
+        self.activity.appendleft({"time": datetime.now(timezone.utc).isoformat(), "level": level, "text": text})
+        logger.info(text)
+        return text
+
+    def state(self) -> dict:
+        """Everything the dashboard shows, in one snapshot."""
+        def describe(ticker: str) -> dict:
+            market = self.client.market(ticker) or {}
+            title, outcome = market.get("title", ""), market.get("yes_sub_title", "")
+            if outcome and outcome.lower() not in title.lower():
+                title = f"{title} ({outcome})"  # "Who will win?" says nothing without the name
+            return {"title": title, "url": market.get("_url", "https://kalshi.com/portfolio")}
+
+        def position_row(position) -> dict:
+            """A position with what it would fetch if sold into the best bid right now."""
+            market = self.client.market(position.ticker)
+            row = position.model_dump() | describe(position.ticker) | {"price_cents": None, "profit_cents": None}
+            if market:
+                # Selling NO means hitting the YES ask from the other side.
+                if position.side == "yes":
+                    price = market["yes_bid"]
                 else:
-                    failed = True
-                    logger.warning(
-                        "Arb leg failed for %s in event %s — partial fill risk!",
-                        signal.ticker, event_ticker,
-                    )
-                    break
+                    price = 100 - market["yes_ask"] if market["yes_ask"] else 0
+                row["price_cents"] = price
+                row["profit_cents"] = price * position.count - position.cost_cents
+            return row
 
-            if failed and submitted_ids:
-                logger.warning(
-                    "Arb group %s: %d/%d legs filled before failure. "
-                    "Manual review needed for partial arb position.",
-                    event_ticker, len(submitted_ids), len(group_signals),
-                )
-
-    def _update_paper_balance(self, signal: StrategySignal, netting_payout: int):
-        """Update in-memory paper balance after a fill."""
-        cost = signal.price_cents * signal.count
-        fee = 0
-        if not signal.post_only:
-            fee = calculate_taker_fee(signal.price_cents, signal.count)
-
-        if signal.action == "buy":
-            self._balance_cents -= cost + fee
-        else:
-            self._balance_cents += cost - fee
-
-        # Credit netting payout ($1 per netted pair)
-        if netting_payout > 0:
-            self._balance_cents += netting_payout
-
-    async def _profit_taking_loop(self):
-        """Check positions for profit targets and TTL-based exits every 30 seconds."""
-        multiplier = self.config.risk.profit_target_multiplier
-        ttl_sec = self.config.strategies.market_maker.position_ttl_sec
-        logger.info("Profit-taker running (target: %.1fx, TTL: %ds)", multiplier, ttl_sec)
-
-        while self._running:
-            try:
-                if await self.risk.is_kill_switch_active():
-                    await asyncio.sleep(30)
-                    continue
-
-                now = datetime.now(timezone.utc)
-                positions = await self.db.get_all_positions()
-                for pos in positions:
-                    ticker = pos["ticker"]
-                    yes_count = pos["yes_count"]
-                    no_count = pos["no_count"]
-                    avg_price = pos["avg_price_cents"]
-
-                    if yes_count <= 0 and no_count <= 0:
-                        continue
-                    if avg_price <= 0:
-                        continue
-
-                    # Check position TTL — force exit stale positions
-                    opened_at_str = pos.get("opened_at", "")
-                    position_expired = False
-                    if opened_at_str:
-                        try:
-                            opened_at = datetime.strptime(opened_at_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                            age_sec = (now - opened_at).total_seconds()
-                            if age_sec > ttl_sec:
-                                position_expired = True
-                        except (ValueError, TypeError):
-                            pass
-
-                    # Fetch current orderbook to see if we can sell at target
-                    try:
-                        ob = await self.client.get_market_orderbook(ticker)
-                    except Exception as e:
-                        logger.debug("Profit-taker: can't fetch OB for %s: %s", ticker, e)
-                        continue
-
-                    # For YES positions: sell YES when current best bid >= 2x avg cost OR TTL expired
-                    if yes_count > 0 and ob.best_yes_bid is not None:
-                        target_price = int(avg_price * multiplier)
-                        target_price = min(target_price, 99)
-
-                        should_sell = ob.best_yes_bid >= target_price
-                        exit_reason = f"PROFIT TAKE: bought@{avg_price:.0f}c, selling@{ob.best_yes_bid}c ({multiplier:.1f}x)"
-
-                        if not should_sell and position_expired:
-                            should_sell = True
-                            exit_reason = f"TTL EXIT: bought@{avg_price:.0f}c, held>{ttl_sec}s, exit@{ob.best_yes_bid}c"
-
-                        if should_sell:
-                            sell_price = ob.best_yes_bid
-                            no_price = 100 - sell_price
-                            if 1 <= no_price <= 99:
-                                sig = StrategySignal(
-                                    strategy="profit_taker",
-                                    ticker=ticker,
-                                    side="no",
-                                    action="buy",
-                                    price_cents=no_price,
-                                    count=yes_count,
-                                    reason=exit_reason,
-                                    post_only=True,
-                                )
-                                is_valid, reason = await self.risk.validate_signal(sig, self._balance_cents)
-                                if not is_valid:
-                                    logger.info("Profit-taker signal rejected for %s: %s", ticker, reason)
-                                    continue
-                                order_id, _ = await self.order_manager.submit_order(sig)
-                                if order_id:
-                                    profit = (sell_price - avg_price) * yes_count
-                                    logger.info(
-                                        "%s on %s: %d YES sold @%dc (cost %dc) = %+dc",
-                                        "TTL EXIT" if position_expired else "PROFIT TAKEN",
-                                        ticker, yes_count, sell_price, int(avg_price), int(profit),
-                                    )
-                                    if self.config.mode == "paper":
-                                        self._balance_cents += sell_price * yes_count
-                        else:
-                            logger.debug(
-                                "  %s: hold YES x%d (avg=%dc, target=%dc, bid=%dc)",
-                                ticker, yes_count, int(avg_price), target_price, ob.best_yes_bid,
-                            )
-
-                    # For NO positions: sell NO when current best no bid >= target OR TTL expired
-                    if no_count > 0 and ob.no_bids:
-                        best_no_bid = max(l.price for l in ob.no_bids)
-                        no_avg = pos.get("avg_no_price_cents", 0.0)
-                        if no_avg <= 0:
-                            no_avg = 100 - avg_price if avg_price > 0 else 0
-                        target_no = int(no_avg * multiplier)
-                        target_no = min(target_no, 99)
-
-                        should_sell = best_no_bid >= target_no and no_avg > 0
-                        exit_reason = f"PROFIT TAKE NO: cost@{no_avg:.0f}c, selling@{best_no_bid}c ({multiplier:.1f}x)"
-
-                        if not should_sell and position_expired and no_avg > 0:
-                            should_sell = True
-                            exit_reason = f"TTL EXIT NO: cost@{no_avg:.0f}c, held>{ttl_sec}s, exit@{best_no_bid}c"
-
-                        if should_sell:
-                            sig = StrategySignal(
-                                strategy="profit_taker",
-                                ticker=ticker,
-                                side="yes",
-                                action="buy",
-                                price_cents=100 - best_no_bid,
-                                count=no_count,
-                                reason=exit_reason,
-                                post_only=True,
-                            )
-                            is_valid, reason = await self.risk.validate_signal(sig, self._balance_cents)
-                            if not is_valid:
-                                logger.info("Profit-taker signal rejected for %s: %s", ticker, reason)
-                                continue
-                            order_id, _ = await self.order_manager.submit_order(sig)
-                            if order_id:
-                                logger.info(
-                                    "%s on %s: %d NO sold @%dc",
-                                    "TTL EXIT" if position_expired else "PROFIT TAKEN",
-                                    ticker, no_count, best_no_bid,
-                                )
-                                if self.config.mode == "paper":
-                                    self._balance_cents += best_no_bid * no_count
-
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error("Profit-taker error: %s", e, exc_info=True)
-
-            await asyncio.sleep(30)
-
-    async def _reconciliation_loop(self):
-        """Reconcile fills first (so we know which orders filled), then orders."""
-        while self._running:
-            try:
-                # Fills first — so reconcile_orders can check if an order has fills
-                await self.order_manager.reconcile_fills()
-                await self.order_manager.reconcile_orders()
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error("Reconciliation error: %s", e)
-            await asyncio.sleep(10)  # match strategy scan interval for fast sell placement
-
-    async def _pnl_loop(self):
-        """Take PnL snapshots every 5 minutes."""
-        while self._running:
-            try:
-                # Fetch live balance if in live mode
-                if self.config.mode == "live":
-                    try:
-                        self._balance_cents = await self.client.get_balance()
-                    except Exception as e:
-                        logger.warning("Balance fetch failed: %s", e)
-
-                # Realized PnL = actual profit from completed trades (netting)
-                realized_pnl = await self.db.get_total_realized_pnl()
-                exposure = await self.db.get_total_exposure_cents()
-                equity = self._balance_cents + exposure  # cash + locked-in orders
-
-                await self.db.insert_pnl_snapshot(
-                    balance_cents=self._balance_cents,
-                    equity_cents=equity,
-                    realized_pnl_cents=realized_pnl,
-                    daily_pnl_cents=realized_pnl,  # daily = realized (hard cash)
-                )
-
-                # Check daily loss limit
-                if realized_pnl < -self.config.risk.max_daily_loss_cents:
-                    await self.risk.activate_kill_switch(
-                        f"Daily loss limit exceeded: {realized_pnl}c"
-                    )
-                    await self.order_manager.cancel_all_orders()
-
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error("PnL snapshot error: %s", e)
-
-            await asyncio.sleep(300)  # 5 minutes
-
-    @property
-    def balance_cents(self) -> int:
-        return self._balance_cents
+        positions = [position_row(p) for p in self.portfolio.positions]
+        limits = self.config.risk
+        return {
+            "live": self.live,
+            "environment": self.config.api.environment,
+            "has_account": self.has_account,
+            "account_error": self._account_error,
+            "paused_because": self.risk.paused_because,
+            "balance_cents": self.portfolio.balance_cents,
+            "exposure_cents": self.risk.added_exposure_cents(self.portfolio),
+            "exposure_limit_cents": limits.max_total_exposure_cents,
+            "session_pnl_cents": self.portfolio.equity_cents - (self._start_equity or self.portfolio.equity_cents),
+            "loss_limit_cents": limits.max_daily_loss_cents,
+            "open_profit_cents": sum(p["profit_cents"] or 0 for p in positions),
+            "scans": [
+                {"strategy": s.name, "label": s.label, "summary": s.last_scan, "near_misses": s.near_misses}
+                for s in self.strategies
+            ],
+            "opportunities": sorted(
+                (o.model_dump(mode="json") for o in self.opportunities.values()),
+                key=lambda o: o["edge_cents"], reverse=True,
+            ),
+            "positions": positions,
+            "orders": [
+                o.model_dump(mode="json") | describe(o.ticker) | {"managed": o.ticker in self._managed}
+                for o in self.portfolio.orders
+            ],
+            "activity": list(self.activity),
+        }

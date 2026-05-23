@@ -1,229 +1,79 @@
-"""Tests for the buy-then-sell market maker strategy."""
+"""Market maker: which spreads it shows and how it prices the two orders."""
 
 import pytest
-from unittest.mock import AsyncMock
 
-from bot.config import BotConfig
-from bot.models import Orderbook, OrderbookLevel
+from bot.models import Position
 from bot.strategies.market_maker import MarketMakerStrategy
+from tests.conftest import book, market
 
 
 @pytest.fixture
-def strategy(config, db):
-    """Create a market maker strategy with mocked client."""
-    client = AsyncMock()
-    s = MarketMakerStrategy(config, client, db)
-    return s
+def strategy(config, client):
+    config.strategies.market_maker.min_spread_cents = 4
+    config.market_filters.min_volume = 100
+    config.market_filters.series_prefixes = []
+    return MarketMakerStrategy(config, client)
 
 
-def _mock_target_markets(strategy, markets):
-    strategy._get_target_markets = AsyncMock(return_value=markets)
+async def scan(strategy, markets, live_book):
+    strategy.client.get_all_markets_via_events.return_value = markets
+    strategy.client.get_market_orderbook.return_value = live_book
+    return await strategy.scan()
 
 
-class TestSpreadCalculation:
-    def test_wide_spread(self, sample_orderbook_wide):
-        assert sample_orderbook_wide.best_yes_bid == 45
-        assert sample_orderbook_wide.best_yes_ask == 50
-        assert sample_orderbook_wide.spread == 5
+@pytest.mark.asyncio
+async def test_wide_spread_becomes_a_bid_one_cent_inside(strategy):
+    found = await scan(strategy, [market(bid=45, ask=50)], book(bid=45, ask=50))
 
-    def test_narrow_spread(self, sample_orderbook_narrow):
-        assert sample_orderbook_narrow.spread == 1
-
-    def test_no_spread(self, sample_orderbook_no_spread):
-        assert sample_orderbook_no_spread.spread == 0
-
-    def test_empty_orderbook(self):
-        ob = Orderbook(ticker="EMPTY")
-        assert ob.best_yes_bid is None
-        assert ob.best_yes_ask is None
-        assert ob.spread is None
+    assert len(found) == 1
+    leg = found[0].legs[0]
+    assert (leg.side, leg.price_cents, leg.post_only) == ("yes", 46, True)
+    assert found[0].edge_cents == 4  # buy at 46, sell at 50
+    assert found[0].numbers == {"bid": 45, "ask": 50}
 
 
-class TestBuySignals:
-    @pytest.mark.asyncio
-    async def test_places_buy_on_wide_spread(self, strategy, sample_orderbook_wide, db):
-        """Spread >= 4c, no position, no orders → 1 buy signal at bid+1."""
-        _mock_target_markets(strategy, [
-            {"ticker": "TEST-TICKER", "event_ticker": "EVENT-1", "series_ticker": "TEST-SERIES",
-             "yes_bid": 45, "yes_ask": 50}
-        ])
-        strategy.client.get_market_orderbook = AsyncMock(return_value=sample_orderbook_wide)
-
-        signals = await strategy.generate_signals()
-
-        assert len(signals) == 1
-        sig = signals[0]
-        assert sig.side == "yes"
-        assert sig.action == "buy"
-        assert sig.price_cents == 46  # best_bid(45) + 1
-        assert sig.post_only is True
-
-    @pytest.mark.asyncio
-    async def test_skips_narrow_spread(self, strategy, sample_orderbook_narrow):
-        """Spread < min_spread_cents → no signal."""
-        _mock_target_markets(strategy, [
-            {"ticker": "TEST-TICKER", "event_ticker": "EVENT-1", "series_ticker": "TEST-SERIES"}
-        ])
-        strategy.client.get_market_orderbook = AsyncMock(return_value=sample_orderbook_narrow)
-
-        signals = await strategy.generate_signals()
-        assert len(signals) == 0
-
-    @pytest.mark.asyncio
-    async def test_empty_market_list(self, strategy):
-        _mock_target_markets(strategy, [])
-        signals = await strategy.generate_signals()
-        assert len(signals) == 0
-
-    @pytest.mark.asyncio
-    async def test_skips_when_resting_order_exists(self, strategy, sample_orderbook_wide, db):
-        """Already have a resting buy → don't place another."""
-        _mock_target_markets(strategy, [
-            {"ticker": "TEST-TICKER", "event_ticker": "EVENT-1", "series_ticker": "TEST-SERIES",
-             "yes_bid": 45, "yes_ask": 50}
-        ])
-        strategy.client.get_market_orderbook = AsyncMock(return_value=sample_orderbook_wide)
-
-        mock_resting = [
-            {"ticker": "TEST-TICKER", "side": "yes", "price_cents": 46,
-             "order_id": "existing-1", "created_at": "2099-01-01 00:00:00"},
-        ]
-        strategy.db.get_resting_orders = AsyncMock(return_value=mock_resting)
-
-        signals = await strategy.generate_signals()
-        assert len(signals) == 0
-
-    @pytest.mark.asyncio
-    async def test_skips_when_at_inventory_limit(self, strategy, sample_orderbook_wide, db):
-        """YES inventory at max → don't place buy."""
-        _mock_target_markets(strategy, [
-            {"ticker": "TEST-TICKER", "event_ticker": "EVENT-1", "series_ticker": "TEST-SERIES",
-             "yes_bid": 45, "yes_ask": 50}
-        ])
-        strategy.client.get_market_orderbook = AsyncMock(return_value=sample_orderbook_wide)
-        await db.upsert_position("TEST-TICKER", yes_count=4, no_count=0)
-
-        signals = await strategy.generate_signals()
-        # Should get a sell signal (has inventory), not a buy
-        buys = [s for s in signals if s.side == "yes"]
-        assert len(buys) == 0
+@pytest.mark.asyncio
+async def test_narrow_quote_is_never_fetched(strategy):
+    assert await scan(strategy, [market(bid=49, ask=50)], book(bid=49, ask=50)) == []
+    strategy.client.get_market_orderbook.assert_not_called()
 
 
-class TestSellOnFill:
-    @pytest.mark.asyncio
-    async def test_sells_immediately_on_fill(self, strategy, sample_orderbook_wide, db):
-        """Have YES inventory → immediately place sell at the ask to capture spread."""
-        _mock_target_markets(strategy, [
-            {"ticker": "TEST-TICKER", "event_ticker": "EVENT-1", "series_ticker": "TEST-SERIES",
-             "yes_bid": 45, "yes_ask": 50}
-        ])
-        strategy.client.get_market_orderbook = AsyncMock(return_value=sample_orderbook_wide)
-        # Simulate a filled buy at 46c
-        await db.upsert_position("TEST-TICKER", yes_count=1, no_count=0, avg_price_cents=46)
-
-        signals = await strategy.generate_signals()
-
-        sells = [s for s in signals if s.side == "no"]
-        assert len(sells) == 1
-        sell = sells[0]
-        assert sell.action == "buy"  # buying NO = selling YES
-        assert sell.post_only is True
-        # sell_price = best_ask(50), no_price = 100 - 50 = 50
-        assert sell.price_cents == 50
-        assert "SELL" in sell.reason
-        assert "profit" in sell.reason.lower()
-
-    @pytest.mark.asyncio
-    async def test_sell_at_min_profit_when_spread_narrowed(self, strategy, db):
-        """Spread narrowed below 4c → sell at avg_price+1 (1c profit, exit position)."""
-        narrow_ob = Orderbook(
-            ticker="TEST-TICKER",
-            yes_bids=[OrderbookLevel(price=45, quantity=10)],
-            no_bids=[OrderbookLevel(price=53, quantity=10)],  # ask = 47, spread = 2c
-        )
-        _mock_target_markets(strategy, [
-            {"ticker": "TEST-TICKER", "event_ticker": "EVENT-1", "series_ticker": "TEST-SERIES",
-             "yes_bid": 45, "yes_ask": 47}
-        ])
-        strategy.client.get_market_orderbook = AsyncMock(return_value=narrow_ob)
-        await db.upsert_position("TEST-TICKER", yes_count=1, no_count=0, avg_price_cents=46)
-
-        signals = await strategy.generate_signals()
-
-        sells = [s for s in signals if s.side == "no"]
-        assert len(sells) == 1  # sell at avg+1 to exit
-        sell = sells[0]
-        # sell_price = 46 + 1 = 47, so no_price = 100 - 47 = 53
-        assert sell.price_cents == 53
-        assert "profit=1" in sell.reason
-
-    @pytest.mark.asyncio
-    async def test_no_sell_if_already_resting(self, strategy, sample_orderbook_wide, db):
-        """Already have a sell order resting → don't place another."""
-        _mock_target_markets(strategy, [
-            {"ticker": "TEST-TICKER", "event_ticker": "EVENT-1", "series_ticker": "TEST-SERIES",
-             "yes_bid": 45, "yes_ask": 50}
-        ])
-        strategy.client.get_market_orderbook = AsyncMock(return_value=sample_orderbook_wide)
-        await db.upsert_position("TEST-TICKER", yes_count=1, no_count=0, avg_price_cents=46)
-
-        mock_resting = [
-            {"ticker": "TEST-TICKER", "side": "no", "price_cents": 51,
-             "order_id": "sell-1", "created_at": "2099-01-01 00:00:00"},
-        ]
-        strategy.db.get_resting_orders = AsyncMock(return_value=mock_resting)
-
-        signals = await strategy.generate_signals()
-
-        sells = [s for s in signals if s.side == "no"]
-        assert len(sells) == 0
+@pytest.mark.asyncio
+async def test_spread_that_closed_on_the_live_book_is_dropped(strategy):
+    assert await scan(strategy, [market(bid=45, ask=50)], book(bid=49, ask=50)) == []
 
 
-class TestBuyTimeout:
-    @pytest.mark.asyncio
-    async def test_cancels_stale_buy(self, strategy, sample_orderbook_wide, db):
-        """Buy order older than buy_timeout_sec → cancel."""
-        _mock_target_markets(strategy, [
-            {"ticker": "TEST-TICKER", "event_ticker": "EVENT-1", "series_ticker": "TEST-SERIES",
-             "yes_bid": 45, "yes_ask": 50}
-        ])
-        strategy.client.get_market_orderbook = AsyncMock(return_value=sample_orderbook_wide)
-        strategy.order_manager = AsyncMock()
-        strategy.order_manager.cancel_all_orders = AsyncMock()
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unwanted", [
+    {"volume": 10},            # too thin
+    {"days": 30},              # closes too far out
+    {"_whole_cents": False},   # priced in fractions of a cent
+    {"ask": 0},                # one-sided quote
+])
+async def test_filters(strategy, unwanted):
+    assert await scan(strategy, [market(**unwanted)], book(bid=45, ask=50)) == []
 
-        # Resting buy from 5 minutes ago (well past 2 min timeout)
-        mock_resting = [
-            {"ticker": "TEST-TICKER", "side": "yes", "price_cents": 46,
-             "order_id": "old-buy", "created_at": "2020-01-01 00:00:00"},
-        ]
-        strategy.db.get_resting_orders = AsyncMock(return_value=mock_resting)
 
-        await strategy.generate_signals()
+@pytest.mark.asyncio
+async def test_refresh_reprices_from_the_live_book(strategy):
+    found = await scan(strategy, [market(bid=45, ask=50)], book(bid=45, ask=50))
+    strategy.client.market.return_value = market(bid=45, ask=50)
 
-        strategy.order_manager.cancel_all_orders.assert_called()
+    strategy.client.get_market_orderbook.return_value = book(bid=40, ask=50)
+    assert (await strategy.refresh(found[0])).legs[0].price_cents == 41
 
-    @pytest.mark.asyncio
-    async def test_keeps_fresh_buy(self, strategy, sample_orderbook_wide, db):
-        """Buy order within timeout → keep it, don't place new one."""
-        _mock_target_markets(strategy, [
-            {"ticker": "TEST-TICKER", "event_ticker": "EVENT-1", "series_ticker": "TEST-SERIES",
-             "yes_bid": 45, "yes_ask": 50}
-        ])
-        strategy.client.get_market_orderbook = AsyncMock(return_value=sample_orderbook_wide)
-        strategy.order_manager = AsyncMock()
-        strategy.order_manager.cancel_all_orders = AsyncMock()
+    strategy.client.get_market_orderbook.return_value = book(bid=48, ask=50)
+    assert await strategy.refresh(found[0]) is None
 
-        # Resting buy from the future (always fresh)
-        mock_resting = [
-            {"ticker": "TEST-TICKER", "side": "yes", "price_cents": 46,
-             "order_id": "fresh-buy", "created_at": "2099-01-01 00:00:00"},
-        ]
-        strategy.db.get_resting_orders = AsyncMock(return_value=mock_resting)
 
-        signals = await strategy.generate_signals()
+def test_exit_offers_at_the_ask(strategy):
+    held = Position(ticker="T", side="yes", count=1, cost_cents=46)
+    quote = strategy.exit_quote(held, book(bid=45, ask=50))
+    # Selling YES at 50 is sent as buying NO at 50.
+    assert (quote.side, quote.price_cents, quote.count, quote.post_only) == ("no", 50, 1, True)
 
-        # Should not cancel
-        strategy.order_manager.cancel_all_orders.assert_not_called()
-        # Should not place new buy (ticker already has resting order)
-        buys = [s for s in signals if s.side == "yes"]
-        assert len(buys) == 0
+
+def test_exit_never_sells_below_cost(strategy):
+    held = Position(ticker="T", side="yes", count=1, cost_cents=46)
+    quote = strategy.exit_quote(held, book(bid=40, ask=44))
+    assert quote.price_cents == 100 - 47  # one cent over cost

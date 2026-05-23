@@ -1,95 +1,82 @@
-"""Risk manager: kill switch, position/loss limits, signal validation."""
+"""Risk limits, checked against the live Kalshi portfolio before any order is sent."""
 
 import logging
 from typing import Optional
 
 from bot.config import BotConfig
-from bot.db import Database
-from bot.models import StrategySignal
+from bot.models import Portfolio, StrategySignal
+from bot.utils import format_cents
 
 logger = logging.getLogger("kalshi_bot")
 
 
 class RiskManager:
-    """Validates trading signals against risk constraints."""
+    def __init__(self, config: BotConfig):
+        self._limits = config.risk
+        self.paused_because = ""  # empty while trading is allowed
+        # What was already at risk when the bot started. The exposure limit
+        # only covers what the bot adds on top of that.
+        self.exposure_at_start_cents = 0
 
-    def __init__(self, config: BotConfig, db: Database):
-        self.config = config
-        self.db = db
-        self._risk_cfg = config.risk
+    @property
+    def paused(self) -> bool:
+        return bool(self.paused_because)
 
-    async def validate_signal(self, signal: StrategySignal, balance_cents: int) -> tuple[bool, str]:
-        """Validate a trading signal against all risk checks.
+    def pause(self, reason: str):
+        self.paused_because = reason
+        logger.critical("Trading paused: %s", reason)
 
-        Returns (is_valid, rejection_reason).
-        """
-        # 1. Kill switch
-        if await self.db.is_kill_switch_active():
-            return False, "Kill switch is active"
+    def resume(self):
+        self.paused_because = ""
+        logger.warning("Trading resumed")
 
-        # Detect closing/netting trades: buying opposite side of existing position
-        position = await self.db.get_position(signal.ticker)
-        is_closing = False
-        if position:
-            if signal.side == "no" and position["yes_count"] > 0:
-                is_closing = True  # buying NO to close YES
-            elif signal.side == "yes" and position["no_count"] > 0:
-                is_closing = True  # buying YES to close NO
+    def check(self, signals: list[StrategySignal], portfolio: Portfolio) -> Optional[str]:
+        """Why these orders may not be placed together, or None if they may."""
+        if self.paused:
+            return f"Trading is paused: {self.paused_because}"
 
-        # 2. Position limit per ticker — skip for closing trades
-        if position and not is_closing:
-            current_count = position["yes_count"] + position["no_count"]
-            if current_count + signal.count > self._risk_cfg.max_contracts_per_ticker:
-                reason = f"Position limit: {current_count}+{signal.count} > {self._risk_cfg.max_contracts_per_ticker} for {signal.ticker}"
-                await self._log_risk_event("position_limit", reason)
-                return False, reason
+        new_cost = 0
+        for signal in signals:
+            if not 1 <= signal.price_cents <= 99 or signal.count < 1:
+                return f"Bad order for {signal.ticker}: {signal.count} at {signal.price_cents}c"
 
-        # 3. Total exposure — skip for closing trades (they reduce net exposure)
-        if not is_closing:
-            total_exposure = await self.db.get_total_exposure_cents()
-            order_cost = signal.price_cents * signal.count
-            if total_exposure + order_cost > self._risk_cfg.max_total_exposure_cents:
-                reason = f"Exposure limit: {total_exposure}+{order_cost} > {self._risk_cfg.max_total_exposure_cents}"
-                await self._log_risk_event("exposure_limit", reason)
-                return False, reason
+            held = portfolio.position(signal.ticker)
+            if held and held.side != signal.side:
+                continue  # buying the other side closes the position, which lowers risk
 
-        # 4. Daily loss limit
-        daily_pnl = await self.db.get_daily_pnl()
-        if daily_pnl < -self._risk_cfg.max_daily_loss_cents:
-            reason = f"Daily loss limit: PnL={daily_pnl}c exceeds -{self._risk_cfg.max_daily_loss_cents}c"
-            await self.activate_kill_switch(reason)
-            return False, reason
+            contracts = (
+                (held.count if held else 0)
+                + sum(order.remaining for order in portfolio.orders_for(signal.ticker))
+                + signal.count
+            )
+            if contracts > self._limits.max_contracts_per_ticker:
+                return (
+                    f"{signal.ticker} would reach {contracts} contracts; "
+                    f"the limit is {self._limits.max_contracts_per_ticker} per market"
+                )
+            new_cost += signal.cost_cents
 
-        # 5. Minimum balance
-        order_cost = signal.price_cents * signal.count
-        if balance_cents - order_cost < self._risk_cfg.min_balance_cents:
-            reason = f"Balance limit: {balance_cents}-{order_cost} < {self._risk_cfg.min_balance_cents}c min"
-            await self._log_risk_event("balance_limit", reason)
-            return False, reason
+        exposure = self.added_exposure_cents(portfolio) + new_cost
+        if exposure > self._limits.max_total_exposure_cents:
+            return (
+                f"Money put at risk this session would reach {format_cents(exposure)}; "
+                f"the limit is {format_cents(self._limits.max_total_exposure_cents)}"
+            )
+        if portfolio.balance_cents - new_cost < self._limits.min_balance_cents:
+            return (
+                f"This costs {format_cents(new_cost)} and would leave less than the "
+                f"{format_cents(self._limits.min_balance_cents)} cash floor"
+            )
+        return None
 
-        # 6. Basic sanity: price in valid range
-        if not (1 <= signal.price_cents <= 99):
-            return False, f"Invalid price: {signal.price_cents}c (must be 1-99)"
+    def added_exposure_cents(self, portfolio: Portfolio) -> int:
+        return max(0, portfolio.exposure_cents - self.exposure_at_start_cents)
 
-        if signal.count < 1:
-            return False, f"Invalid count: {signal.count}"
-
-        return True, ""
-
-    async def activate_kill_switch(self, reason: str):
-        """Activate the kill switch and log the event."""
-        await self.db.set_kill_switch(True)
-        await self._log_risk_event("kill_switch", reason)
-        logger.critical("KILL SWITCH ACTIVATED: %s", reason)
-
-    async def deactivate_kill_switch(self):
-        """Deactivate the kill switch."""
-        await self.db.set_kill_switch(False)
-        logger.warning("Kill switch deactivated")
-
-    async def is_kill_switch_active(self) -> bool:
-        return await self.db.is_kill_switch_active()
-
-    async def _log_risk_event(self, event_type: str, reason: str, details: str = ""):
-        await self.db.insert_risk_event(event_type, reason, details)
-        logger.warning("Risk event [%s]: %s", event_type, reason)
+    def check_loss(self, start_equity_cents: int, portfolio: Portfolio):
+        """Pause trading once this session's realized loss passes the daily limit."""
+        loss = start_equity_cents - portfolio.equity_cents
+        if not self.paused and loss > self._limits.max_daily_loss_cents:
+            self.pause(
+                f"down {format_cents(loss)} this session, past the "
+                f"{format_cents(self._limits.max_daily_loss_cents)} loss limit"
+            )
