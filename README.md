@@ -1,8 +1,6 @@
 # kalshi mispricings tool
 
-a python bot that scans [kalshi](https://kalshi.com) for prices that don't add up and shows them on a local dashboard. it never trades on its own. you hit trade or skip, and it only sends an order after a risk check.
-
-no database. positions and resting orders are read straight from your kalshi account.
+a python bot that scans [kalshi](https://kalshi.com) for prices that don't add up/mispricings so you can take advantage of it
 
 ## strategies
 
@@ -11,12 +9,14 @@ no database. positions and resting orders are read straight from your kalshi acc
 `bot/strategies/market_maker.py`
 
 looks for markets with a wide gap between the bid and the ask that close within 5 days.
+basically we are becoming a mini citadel market maker:
 
 - if you approve one, it posts a bid 1 cent above the best bid
 - when that fills, it offers the contract back at the ask
 - if the bid sits unfilled for 2 minutes, it cancels
 
 both orders rest on the book, so neither pays a taker fee. the profit is the spread.
+Ive easily turned about 5 dollars of this into 20 in a day of market making.
 
 ### ladders (arbitrage)
 
@@ -26,8 +26,6 @@ some events are a set of brackets where only one can win, like tomorrow's high t
 
 - yes on every bracket costs less than $1 total → buy them all
 - the yes bids add up to more than $1 → buy no on each of those
-
-the edge is counted after taker fees, and it needs at least 3 cents to show up. an event only counts if every bracket is open and tradable, so a missing bracket can't fake a mispricing.
 
 ## run it
 
@@ -55,4 +53,4 @@ point `api.private_key_path` in `config.yaml` at your key file, then open `http:
 
 ## disclaimer
 
-for research and learning. live mode uses real money, so use it at your own risk.
+for research and learning. live mode uses real money, so use it at your own risk. Im not responsible if you go broke.
